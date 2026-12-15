@@ -419,7 +419,10 @@ pub async fn run_with_progress(args: SyncArgs, sink: &dyn ProgressSink) -> Resul
         sink.phase_start("push").await;
         eprintln!("Pushing to remote...");
         sink.message("Pushing to remote...").await;
-        let hostname = gethostname::gethostname().to_string_lossy().to_string();
+        let hostname = config.ingest.host_override().map_or_else(
+            || gethostname::gethostname().to_string_lossy().to_string(),
+            str::to_string,
+        );
         let message = format!(
             "sync: {} new sessions from {}",
             ingest_result.ingested, hostname
