@@ -122,6 +122,11 @@ fn migrate_v12_to_v13_adds_source_state_and_is_repeatable() {
         .query_row("SELECT count(*) FROM session_sources", [], |row| row.get(0))
         .unwrap();
     assert_eq!(sources, 0);
+    let held: i64 = db
+        .conn()
+        .query_row("SELECT count(*) FROM held_sources", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(held, 0);
     let notes: String = db
         .conn()
         .query_row("SELECT notes FROM sessions WHERE id = 's1'", [], |row| {
@@ -166,4 +171,11 @@ fn v13_step_converges_when_another_build_took_the_version_number() {
             [],
         )
         .expect("session_sources exists");
+    db.conn()
+        .execute(
+            "INSERT INTO held_sources(source_path, session_id, size, phase, message, updated_at)
+             VALUES ('/tmp/old/s1.jsonl', 's1', 4, 'parsing', 'broken', '2025-01-01T00:00:00+00:00')",
+            [],
+        )
+        .expect("held_sources exists");
 }

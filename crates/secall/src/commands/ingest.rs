@@ -9,7 +9,7 @@ use secall_core::{
             find_sessions_for_cwd,
         },
         duplicates::{resolve_duplicates, Duplicate},
-        growth::{plan, SourceCheck, SourceStat},
+        growth::{claim, plan, History, SourceCheck, SourceStat},
         AgentKind, SessionFork,
     },
     jobs::ProgressSink,
@@ -71,7 +71,7 @@ pub struct IngestError {
     pub message: String,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IngestPhase {
     Detection,
@@ -79,6 +79,27 @@ pub enum IngestPhase {
     DuplicateCheck,
     VaultWrite,
     Indexing,
+}
+
+impl IngestPhase {
+    const PARSING: &'static str = "parsing";
+    const DUPLICATE_CHECK: &'static str = "duplicate_check";
+
+    /// A remembered rejection comes from one of two phases.
+    fn of_held(stored: &str) -> Self {
+        if stored == Self::PARSING {
+            Self::Parsing
+        } else {
+            Self::DuplicateCheck
+        }
+    }
+
+    fn for_held(self) -> &'static str {
+        match self {
+            Self::Parsing => Self::PARSING,
+            _ => Self::DUPLICATE_CHECK,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -123,6 +144,23 @@ impl IngestStats {
             message: error.to_string(),
         });
         self.errors += 1;
+    }
+
+    /// Report a source that was left alone. It does not count as an error.
+    fn hold(
+        &mut self,
+        path: String,
+        session_id: Option<String>,
+        phase: IngestPhase,
+        message: String,
+    ) {
+        self.error_details.push(IngestError {
+            path,
+            session_id,
+            phase,
+            message,
+        });
+        self.held += 1;
     }
 }
 
@@ -535,18 +573,15 @@ fn drop_duplicate_copies(paths: Vec<PathBuf>, stats: &mut IngestStats) -> Vec<Pa
                 path,
                 longest,
                 offset,
-            } => {
-                stats.held += 1;
-                stats.error_details.push(IngestError {
-                    path: path.display().to_string(),
-                    session_id: None,
-                    phase: IngestPhase::DuplicateCheck,
-                    message: format!(
-                        "differs from the longer copy {} at byte {offset}; not ingested",
-                        longest.display()
-                    ),
-                });
-            }
+            } => stats.hold(
+                path.display().to_string(),
+                None,
+                IngestPhase::DuplicateCheck,
+                format!(
+                    "differs from the longer copy {} at byte {offset}; not ingested",
+                    longest.display()
+                ),
+            ),
         }
     }
     paths
@@ -681,32 +716,45 @@ fn ingest_path(
     // Take the stat before parsing. If the file grows in between, the next
     // run sees a size that differs from the stored one and parses it again.
     let source = SourceStat::read(session_path).ok();
+    let id_hint = fast_dedup_key(session_path);
     if let Some(stat) = source.as_ref().filter(|_| !force) {
-        let stored = match db.find_session_source(&stat.path, &fast_dedup_key(session_path)) {
-            Ok(stored) => stored,
+        let known = db.find_held_source(&stat.path).and_then(|held| {
+            let stored = db.find_session_source(&stat.path, &id_hint)?;
+            Ok((held, stored))
+        });
+        let (held, stored) = match known {
+            Ok(known) => known,
             Err(e) => {
                 tracing::warn!(path = %session_path.display(), error = %e, "DB check failed, skipping");
                 stats.fail(session_path, IngestPhase::DuplicateCheck, e);
                 return;
             }
         };
-        match stored.map(|stored| (stored.check(stat), stored)) {
+        if let Some(held) = held.filter(|held| held.is_unchanged(stat)) {
+            stats.hold(
+                stat.path.clone(),
+                Some(held.session_id),
+                IngestPhase::of_held(&held.phase),
+                held.message,
+            );
+            return;
+        }
+        match stored.map(|stored| (stored.check(stat, &id_hint), stored)) {
             Some((SourceCheck::Unchanged | SourceCheck::OlderCopy, _)) => {
                 stats.skipped += 1;
                 return;
             }
             Some((SourceCheck::Truncated, stored)) => {
-                stats.held += 1;
-                stats.error_details.push(IngestError {
-                    path: session_path.display().to_string(),
-                    session_id: Some(stored.session_id),
-                    phase: IngestPhase::DuplicateCheck,
-                    message: format!(
+                stats.hold(
+                    session_path.display().to_string(),
+                    Some(stored.session_id),
+                    IngestPhase::DuplicateCheck,
+                    format!(
                         "source shrank from {} to {} bytes; kept the indexed session \
                          (use --force to rewrite it in place)",
                         stored.size, stat.size
                     ),
-                });
+                );
                 return;
             }
             Some((SourceCheck::Changed, _)) | None => {}
@@ -733,8 +781,38 @@ fn ingest_path(
         }
         Err(e) => {
             tracing::warn!(path = %session_path.display(), error = %e, "failed to parse session file");
-            stats.fail(session_path, IngestPhase::Parsing, e);
+            let message = e.to_string();
+            if let Some(stat) = &source {
+                let indexed = db
+                    .find_session_source(&stat.path, &id_hint)
+                    .ok()
+                    .flatten()
+                    .map(|stored| stored.session_id)
+                    .or_else(|| {
+                        db.session_exists(&id_hint)
+                            .is_ok_and(|exists| exists)
+                            .then_some(id_hint)
+                    });
+                if let Some(session_id) = indexed {
+                    remember_held(db, stat, &session_id, IngestPhase::Parsing, &message);
+                }
+            }
+            stats.fail(session_path, IngestPhase::Parsing, message);
         }
+    }
+}
+
+/// Remember a file that could not update its indexed session. The next run
+/// reports it again from this record and does not parse it.
+fn remember_held(
+    db: &Database,
+    stat: &SourceStat,
+    session_id: &str,
+    phase: IngestPhase,
+    message: &str,
+) {
+    if let Err(e) = db.save_held_source(stat, session_id, phase.for_held(), message) {
+        tracing::warn!(path = stat.path.as_str(), error = %e, "failed to record held source");
     }
 }
 
@@ -1085,9 +1163,16 @@ fn ingest_single_session(
         }
     };
     let mut fork = fork;
-    if let Some(SessionFork::Claude(source)) = &mut fork {
-        if let Err(e) = db.prepare_claude_fork(&mut session, source) {
-            stats.fail_session(&session.id, IngestPhase::DuplicateCheck, e);
+    if let Some(SessionFork::Claude(claude)) = &mut fork {
+        if let Err(e) = db.prepare_claude_fork(&mut session, claude) {
+            let indexed = db.session_exists(&session.id).is_ok_and(|exists| exists);
+            // The record must outlive the indexing transaction.
+            drop(index);
+            let message = e.to_string();
+            if let Some(stat) = source.filter(|_| indexed) {
+                remember_held(db, stat, &session.id, IngestPhase::DuplicateCheck, &message);
+            }
+            stats.fail_session(&session.id, IngestPhase::DuplicateCheck, message);
             return;
         }
     }
@@ -1105,17 +1190,39 @@ fn ingest_single_session(
     let mut delta = None;
     let mut note = None;
     if let Some(stored) = stored {
-        let changes = match plan(&stored.turns, &session.turns, force) {
+        let history = if force {
+            History::Overwrite
+        } else if stored.rebuilt {
+            History::Rebuilt
+        } else {
+            History::Proven
+        };
+        let rejection = source.and_then(|stat| {
+            let id_hint = fast_dedup_key(Path::new(&stat.path));
+            claim(stat, &id_hint, &session.id, stored.source.as_ref()).err()
+        });
+        // A session indexed before sources were recorded may have come from
+        // this very file, so let the turns decide unless `--force` skips them.
+        let planned = match rejection {
+            Some(rejection) if force || stored.source.is_some() => Err(rejection.to_string()),
+            rejection => plan(&stored.turns, &session.turns, history).map_err(|rewrite| {
+                rejection.map_or_else(|| rewrite.to_string(), |r| r.to_string())
+            }),
+        };
+        let changes = match planned {
             Ok(changes) => changes,
-            Err(rewrite) => {
-                tracing::warn!(session = &session.id, reason = %rewrite, "holding rewritten source");
-                stats.held += 1;
-                stats.error_details.push(IngestError {
-                    path: source.map(|s| s.path.clone()).unwrap_or_default(),
-                    session_id: Some(session.id.clone()),
-                    phase: IngestPhase::DuplicateCheck,
-                    message: rewrite.to_string(),
-                });
+            Err(message) => {
+                tracing::warn!(session = &session.id, reason = %message, "holding source");
+                drop(index);
+                if let Some(stat) = source {
+                    remember_held(db, stat, &session.id, IngestPhase::DuplicateCheck, &message);
+                }
+                stats.hold(
+                    source.map(|s| s.path.clone()).unwrap_or_default(),
+                    Some(session.id.clone()),
+                    IngestPhase::DuplicateCheck,
+                    message,
+                );
                 return;
             }
         };

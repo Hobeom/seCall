@@ -1,5 +1,5 @@
 use chrono::TimeZone;
-use secall_core::ingest::growth::plan;
+use secall_core::ingest::growth::{plan, History};
 use secall_core::ingest::{Action, AgentKind, Role, Session, TokenUsage, Turn};
 use secall_core::search::{Bm25Indexer, SimpleTokenizer};
 use secall_core::store::{Database, VectorRepo};
@@ -71,7 +71,7 @@ fn update_keeps_turn_ids_and_clears_vectors_only_for_changed_turns() {
         turn(3, "echo", ""),
     ];
     let stored = db.stored_session("s").unwrap().unwrap();
-    let delta = plan(&stored.turns, &s.turns, false).unwrap();
+    let delta = plan(&stored.turns, &s.turns, History::Proven).unwrap();
     indexer.update_session(&db, &s, &delta, false).unwrap();
 
     assert_eq!(
@@ -88,11 +88,13 @@ fn update_keeps_turn_ids_and_clears_vectors_only_for_changed_turns() {
     );
     assert_eq!(column::<i64>(&db, "SELECT turn_count FROM sessions"), [4]);
     let stored = db.stored_session("s").unwrap().unwrap();
-    assert!(plan(&stored.turns, &s.turns, false).unwrap().is_unchanged());
+    assert!(plan(&stored.turns, &s.turns, History::Proven)
+        .unwrap()
+        .is_unchanged());
 
     // A forced rewrite to a shorter source drops the surplus turns only.
     s.turns.truncate(2);
-    let delta = plan(&stored.turns, &s.turns, true).unwrap();
+    let delta = plan(&stored.turns, &s.turns, History::Overwrite).unwrap();
     indexer.update_session(&db, &s, &delta, true).unwrap();
     assert_eq!(
         column::<i64>(&db, "SELECT id FROM turns ORDER BY turn_index"),

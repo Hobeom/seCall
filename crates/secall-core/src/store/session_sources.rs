@@ -11,6 +11,9 @@ use crate::ingest::growth::{
 };
 use crate::ingest::{Session, Turn};
 
+/// `sessions.status` of a session restored by `reindex --from-vault`.
+const REBUILT_STATUS: &str = "reindexed";
+
 /// What a re-ingest must compare against and must not overwrite.
 #[derive(Debug, Clone)]
 pub struct StoredSession {
@@ -18,7 +21,35 @@ pub struct StoredSession {
     pub archived: bool,
     pub archived_at: Option<DateTime<Utc>>,
     pub vault_path: Option<String>,
+    /// The turns came from the vault note, not from a source file.
+    pub rebuilt: bool,
+    pub source: Option<StoredSource>,
     pub turns: Vec<StoredTurn>,
+}
+
+/// A file that could not update its indexed session, as it was then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldSource {
+    pub session_id: String,
+    pub size: u64,
+    pub mtime_ns: Option<i64>,
+    pub phase: String,
+    pub message: String,
+}
+
+impl HeldSource {
+    pub fn is_unchanged(&self, stat: &SourceStat) -> bool {
+        self.size == stat.size && self.mtime_ns == stat.mtime_ns
+    }
+}
+
+fn stored_source(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSource> {
+    Ok(StoredSource {
+        session_id: r.get(0)?,
+        path: r.get(1)?,
+        size: r.get(2)?,
+        mtime_ns: r.get(3)?,
+    })
 }
 
 impl Database {
@@ -32,16 +63,53 @@ impl Database {
                  WHERE source_path = ?1 OR session_id = ?2
                  ORDER BY source_path = ?1 DESC LIMIT 1",
                 params![path, id_hint],
+                stored_source,
+            )
+            .optional()?)
+    }
+
+    pub fn find_held_source(&self, path: &str) -> Result<Option<HeldSource>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT session_id, size, mtime_ns, phase, message FROM held_sources
+                 WHERE source_path = ?1",
+                [path],
                 |r| {
-                    Ok(StoredSource {
+                    Ok(HeldSource {
                         session_id: r.get(0)?,
-                        path: r.get(1)?,
-                        size: r.get(2)?,
-                        mtime_ns: r.get(3)?,
+                        size: r.get(1)?,
+                        mtime_ns: r.get(2)?,
+                        phase: r.get(3)?,
+                        message: r.get(4)?,
                     })
                 },
             )
             .optional()?)
+    }
+
+    /// Remember why `stat` could not update the indexed session `session_id`.
+    pub fn save_held_source(
+        &self,
+        stat: &SourceStat,
+        session_id: &str,
+        phase: &str,
+        message: &str,
+    ) -> Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO held_sources(source_path, session_id, size, mtime_ns, phase, message, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                stat.path,
+                session_id,
+                stat.size,
+                stat.mtime_ns,
+                phase,
+                message,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn save_session_source(
@@ -54,6 +122,10 @@ impl Database {
         self.conn().execute(
             "DELETE FROM session_sources WHERE source_path = ?1 AND session_id <> ?2",
             params![stat.path, session_id],
+        )?;
+        self.conn().execute(
+            "DELETE FROM held_sources WHERE source_path = ?1",
+            [&stat.path],
         )?;
         self.conn().execute(
             "INSERT INTO session_sources(session_id, source_path, size, mtime_ns, turn_count, updated_at)
@@ -78,7 +150,7 @@ impl Database {
         let row = self
             .conn()
             .query_row(
-                "SELECT session_type, is_archived, archived_at, vault_path
+                "SELECT session_type, is_archived, archived_at, vault_path, status
                  FROM sessions WHERE id = ?1",
                 [session_id],
                 |r| {
@@ -87,13 +159,23 @@ impl Database {
                         r.get::<_, Option<bool>>(1)?,
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((session_type, archived, archived_at, vault_path)) = row else {
+        let Some((session_type, archived, archived_at, vault_path, status)) = row else {
             return Ok(None);
         };
+        let source = self
+            .conn()
+            .query_row(
+                "SELECT session_id, source_path, size, mtime_ns FROM session_sources
+                 WHERE session_id = ?1",
+                [session_id],
+                stored_source,
+            )
+            .optional()?;
 
         // Content is only needed for rows that have no digest to compare.
         let mut stmt = self.conn().prepare(
@@ -135,8 +217,25 @@ impl Database {
                 .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
                 .map(|t| t.with_timezone(&Utc)),
             vault_path,
+            rebuilt: status.as_deref() == Some(REBUILT_STATUS),
+            source,
             turns,
         }))
+    }
+
+    /// Turns rebuilt from the vault note are not a record of the source: the
+    /// note drops tool input and output. Mark them so that the next ingest of
+    /// the source rewrites them instead of holding the source as rewritten.
+    pub fn mark_rebuilt_from_vault(&self, session_id: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE sessions SET status = ?1 WHERE id = ?2",
+            params![REBUILT_STATUS, session_id],
+        )?;
+        self.conn().execute(
+            "UPDATE turns SET digest = NULL, output_digest = NULL WHERE session_id = ?1",
+            [session_id],
+        )?;
+        Ok(())
     }
 
     /// Refresh the columns derived from the transcript. Tags, notes, the
@@ -144,7 +243,7 @@ impl Database {
     pub fn update_session_totals(&self, session: &Session) -> Result<()> {
         self.conn().execute(
             "UPDATE sessions SET end_time = ?1, turn_count = ?2, tokens_in = ?3, tokens_out = ?4,
-                tools_used = ?5, model = COALESCE(model, ?6)
+                tools_used = ?5, model = COALESCE(model, ?6), status = 'indexed'
              WHERE id = ?7",
             params![
                 session.end_time.map(|t| t.to_rfc3339()),

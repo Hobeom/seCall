@@ -54,12 +54,17 @@ pub enum SourceCheck {
 }
 
 impl StoredSource {
-    pub fn check(&self, stat: &SourceStat) -> SourceCheck {
+    /// `id_hint` is the session the file name stands for. A file named for
+    /// something else can be replaced by another session, so its size alone
+    /// does not show that history was lost.
+    pub fn check(&self, stat: &SourceStat, id_hint: &str) -> SourceCheck {
         if stat.size < self.size {
-            if stat.path == self.path {
+            if stat.path != self.path {
+                SourceCheck::OlderCopy
+            } else if id_hint == self.session_id {
                 SourceCheck::Truncated
             } else {
-                SourceCheck::OlderCopy
+                SourceCheck::Changed
             }
         } else if stat.path == self.path && stat.size == self.size && stat.mtime_ns == self.mtime_ns
         {
@@ -67,6 +72,88 @@ impl StoredSource {
         } else {
             SourceCheck::Changed
         }
+    }
+}
+
+/// Why a file may not update the indexed session it parses as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceRejection {
+    /// The file is named for one session and its content gives another. A
+    /// Codex child thread starts with a copy of its parent's metadata, so it
+    /// parses as the parent.
+    OtherSession {
+        named: String,
+        session_id: String,
+        indexed_from: Option<String>,
+    },
+    /// A copy that is shorter than the file the session was indexed from.
+    ShorterCopy {
+        indexed_from: String,
+        indexed_size: u64,
+        size: u64,
+    },
+}
+
+impl fmt::Display for SourceRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OtherSession {
+                named,
+                session_id,
+                indexed_from,
+            } => {
+                write!(
+                    f,
+                    "file is named for session {named} but parses as session {session_id}, \
+                     which is already indexed"
+                )?;
+                if let Some(path) = indexed_from {
+                    write!(f, " from {path}")?;
+                }
+            }
+            Self::ShorterCopy {
+                indexed_from,
+                indexed_size,
+                size,
+            } => write!(
+                f,
+                "file has {size} bytes but the session is indexed from {indexed_from}, \
+                 which had {indexed_size}"
+            )?,
+        }
+        write!(f, "; kept the indexed session")
+    }
+}
+
+impl std::error::Error for SourceRejection {}
+
+/// Decide whether the file at `stat` is a source of the indexed session
+/// `session_id`. `stored` is the file that session was last indexed from.
+/// `--force` does not override a rejection: it would replace the session
+/// with the content of another one, or with less of its own.
+pub fn claim(
+    stat: &SourceStat,
+    id_hint: &str,
+    session_id: &str,
+    stored: Option<&StoredSource>,
+) -> Result<(), SourceRejection> {
+    if stored.is_some_and(|s| s.path == stat.path) {
+        return Ok(());
+    }
+    if id_hint != session_id && super::codex::is_uuid(id_hint) {
+        return Err(SourceRejection::OtherSession {
+            named: id_hint.to_owned(),
+            session_id: session_id.to_owned(),
+            indexed_from: stored.map(|s| s.path.clone()),
+        });
+    }
+    match stored {
+        Some(s) if stat.size < s.size => Err(SourceRejection::ShorterCopy {
+            indexed_from: s.path.clone(),
+            indexed_size: s.size,
+            size: stat.size,
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -236,20 +323,34 @@ impl fmt::Display for HistoryRewrite {
 
 impl std::error::Error for HistoryRewrite {}
 
-/// Without `force`, accept only growth: new turns, a different last stored
-/// turn (it was still in progress), and tool output that arrived late.
+/// How much the indexed turns say about what the source used to hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum History {
+    /// They were parsed from the source. Accept only growth: new turns, a
+    /// different last stored turn (it was still in progress), and tool
+    /// output that arrived late.
+    Proven,
+    /// They were rebuilt from the vault note, which drops tool input and
+    /// output. Any turn may differ, but none may disappear.
+    Rebuilt,
+    /// `--force`: the source wins.
+    Overwrite,
+}
+
 /// `turns[i].index` must equal `i`.
 pub fn plan(
     stored: &[StoredTurn],
     turns: &[Turn],
-    force: bool,
+    history: History,
 ) -> Result<SessionDelta, HistoryRewrite> {
+    let may_shrink = history == History::Overwrite;
+    let may_differ = history != History::Proven;
     let last_stored = stored.iter().map(|t| t.index).max();
     let surplus = stored
         .iter()
         .any(|t| t.index as usize >= turns.len())
         .then_some(turns.len() as u32);
-    if surplus.is_some() && !force {
+    if surplus.is_some() && !may_shrink {
         return Err(HistoryRewrite::Shrunk {
             stored: stored.len(),
             parsed: turns.len(),
@@ -263,7 +364,7 @@ pub fn plan(
     for turn in turns {
         let index = turn.index;
         let Some(proof) = by_index.get(&index) else {
-            if !force && Some(index) < last_stored {
+            if !may_differ && Some(index) < last_stored {
                 return Err(HistoryRewrite::Missing { turn: index });
             }
             delta.inserted.push(index);
@@ -277,7 +378,7 @@ pub fn plan(
             StoredProof::Columns(old) => (*old == TurnColumns::of(turn), true, true),
         };
         if !stable {
-            if !force && Some(index) != last_stored {
+            if !may_differ && Some(index) != last_stored {
                 return Err(HistoryRewrite::Changed { turn: index });
             }
             delta.rewritten.push(index);
@@ -332,7 +433,7 @@ mod tests {
             turn(2, "c and more", ""),
             turn(3, "d", ""),
         ];
-        let delta = plan(&stored(&old), &new, false).unwrap();
+        let delta = plan(&stored(&old), &new, History::Proven).unwrap();
         assert_eq!(
             delta,
             SessionDelta {
@@ -342,7 +443,9 @@ mod tests {
                 ..SessionDelta::default()
             }
         );
-        assert!(plan(&stored(&old), &old, false).unwrap().is_unchanged());
+        assert!(plan(&stored(&old), &old, History::Proven)
+            .unwrap()
+            .is_unchanged());
     }
 
     #[test]
@@ -350,18 +453,23 @@ mod tests {
         let old = [turn(0, "a", ""), turn(1, "b", ""), turn(2, "c", "")];
         let edited = [turn(0, "a", ""), turn(1, "B", ""), turn(2, "c", "")];
         assert_eq!(
-            plan(&stored(&old), &edited, false),
+            plan(&stored(&old), &edited, History::Proven),
             Err(HistoryRewrite::Changed { turn: 1 })
         );
         assert_eq!(
-            plan(&stored(&old), &old[..2], false),
+            plan(&stored(&old), &old[..2], History::Proven),
             Err(HistoryRewrite::Shrunk {
                 stored: 3,
                 parsed: 2
             })
         );
-        assert_eq!(plan(&stored(&old), &edited, true).unwrap().rewritten, [1]);
-        let shrunk = plan(&stored(&old), &old[..2], true).unwrap();
+        assert_eq!(
+            plan(&stored(&old), &edited, History::Overwrite)
+                .unwrap()
+                .rewritten,
+            [1]
+        );
+        let shrunk = plan(&stored(&old), &old[..2], History::Overwrite).unwrap();
         assert_eq!(shrunk.removed_from, Some(2));
         assert!(shrunk.rewritten.is_empty());
     }
@@ -377,13 +485,13 @@ mod tests {
             })
             .collect();
         let grown = [turn(0, "a", "y"), turn(1, "b", ""), turn(2, "c", "")];
-        let delta = plan(&legacy, &grown, false).unwrap();
+        let delta = plan(&legacy, &grown, History::Proven).unwrap();
         assert_eq!(delta.adopted, [0, 1]);
         assert_eq!(delta.inserted, [2]);
-        assert!(plan(&legacy, &old, false).unwrap().is_unchanged());
+        assert!(plan(&legacy, &old, History::Proven).unwrap().is_unchanged());
         let edited = [turn(0, "A", "x"), turn(1, "b", "")];
         assert_eq!(
-            plan(&legacy, &edited, false),
+            plan(&legacy, &edited, History::Proven),
             Err(HistoryRewrite::Changed { turn: 0 })
         );
     }
@@ -401,12 +509,80 @@ mod tests {
             size,
             mtime_ns: Some(mtime_ns),
         };
-        let check = |path, size, mtime| stored.check(&stat(path, size, mtime));
+        let check = |path, size, mtime| stored.check(&stat(path, size, mtime), "s");
         assert_eq!(check("/new/s.jsonl", 100, 5), SourceCheck::Unchanged);
         assert_eq!(check("/new/s.jsonl", 100, 6), SourceCheck::Changed);
         assert_eq!(check("/new/s.jsonl", 140, 6), SourceCheck::Changed);
         assert_eq!(check("/new/s.jsonl", 60, 6), SourceCheck::Truncated);
         assert_eq!(check("/old/s.jsonl", 60, 1), SourceCheck::OlderCopy);
         assert_eq!(check("/other/s.jsonl", 100, 5), SourceCheck::Changed);
+        assert_eq!(
+            stored.check(&stat("/new/s.jsonl", 60, 6), "transcript"),
+            SourceCheck::Changed
+        );
+    }
+
+    #[test]
+    fn rebuilt_turns_may_differ_but_not_disappear() {
+        let old = [turn(0, "a", ""), turn(1, "b", ""), turn(2, "c", "")];
+        let source = [turn(0, "A", "x"), turn(1, "b", ""), turn(2, "c", "")];
+        let delta = plan(&stored(&old), &source, History::Rebuilt).unwrap();
+        assert_eq!(delta.rewritten, [0]);
+        assert_eq!(
+            plan(&stored(&old), &source[..2], History::Rebuilt),
+            Err(HistoryRewrite::Shrunk {
+                stored: 3,
+                parsed: 2
+            })
+        );
+    }
+
+    #[test]
+    fn only_a_source_of_the_session_may_claim_it() {
+        const PARENT: &str = "01a25835-e3ad-7000-8000-000000000001";
+        const CHILD: &str = "01a25836-6969-7000-8000-000000000002";
+        let stored = StoredSource {
+            session_id: PARENT.into(),
+            path: "/sessions/parent.jsonl".into(),
+            size: 100,
+            mtime_ns: Some(5),
+        };
+        let stat = |path: &str, size| SourceStat {
+            path: path.into(),
+            size,
+            mtime_ns: Some(9),
+        };
+        assert_eq!(
+            claim(
+                &stat("/sessions/parent.jsonl", 60),
+                "parent",
+                PARENT,
+                Some(&stored)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            claim(&stat("/moved/s.jsonl", 140), PARENT, PARENT, Some(&stored)),
+            Ok(())
+        );
+        assert!(matches!(
+            claim(&stat("/moved/s.jsonl", 60), PARENT, PARENT, Some(&stored)),
+            Err(SourceRejection::ShorterCopy { .. })
+        ));
+        for known in [Some(&stored), None] {
+            assert!(matches!(
+                claim(&stat("/sessions/child.jsonl", 140), CHILD, PARENT, known),
+                Err(SourceRejection::OtherSession { .. })
+            ));
+        }
+        assert_eq!(
+            claim(
+                &stat("/tmp/transcript.jsonl", 140),
+                "transcript",
+                PARENT,
+                None
+            ),
+            Ok(())
+        );
     }
 }

@@ -81,23 +81,37 @@ impl Env {
         path
     }
 
-    fn ingest(&self, source: &Path, force: bool) -> Value {
+    fn secall(&self) -> Command {
         let root = self.root();
-        let output = Command::new(env!("CARGO_BIN_EXE_secall"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_secall"));
+        command
             .current_dir(root)
             .env("HOME", root)
             .env("USERPROFILE", root)
             .env("SECALL_CONFIG_PATH", root.join("config.toml"))
             .env("SECALL_VAULT_PATH", root.join("vault"))
-            .env("SECALL_DB_PATH", root.join("index.sqlite"))
+            .env("SECALL_DB_PATH", root.join("index.sqlite"));
+        command
+    }
+
+    /// The exit status and the JSON report of one ingest.
+    fn try_ingest(&self, source: &Path, force: bool) -> (bool, Value) {
+        let output = self
+            .secall()
             .arg("ingest")
             .arg(source)
             .args(force.then_some("--force"))
             .args(["--no-semantic", "--no-embed", "--format", "json"])
             .output()
             .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let report =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"));
+        (output.status.success(), report)
+    }
+
+    fn ingest(&self, source: &Path, force: bool) -> Value {
+        let (ok, report) = self.try_ingest(source, force);
+        assert!(ok, "{report}");
         assert_eq!(report["summary"]["errors"], 0, "{report}");
         report
     }
@@ -413,7 +427,10 @@ fn shrunk_or_edited_history_is_held_and_reported() {
     edited.push_str(&claude_event(3, "an edited earlier message"));
     edited.extend((4..=10).map(turn));
     fs::write(&source, &edited).unwrap();
-    held(&env.ingest(&source, false), "at turn 3");
+    let first = env.ingest(&source, false);
+    held(&first, "at turn 3");
+    assert_eq!(env.snapshot(), before);
+    assert_eq!(env.ingest(&source, false), first);
     assert_eq!(env.snapshot(), before);
 
     let mut fewer = transcript(6);
@@ -480,6 +497,119 @@ fn session_without_turns_heals_from_its_source() {
         .query_row("SELECT notes FROM sessions", [], |r| r.get(0))
         .unwrap();
     assert_eq!(notes, "keep this note");
+}
+
+#[test]
+fn unreadable_source_of_an_indexed_session_fails_once() {
+    let env = Env::new();
+    let source = env.source("-home-example-project", &transcript(4));
+    env.ingest(&source, false);
+    let before = env.snapshot();
+
+    fs::write(&source, "not a transcript\n".repeat(200)).unwrap();
+    let (ok, first) = env.try_ingest(&source, false);
+    assert!(!ok, "{first}");
+    assert_eq!(summary(&first, "errors"), 1, "{first}");
+
+    let (ok, second) = env.try_ingest(&source, false);
+    assert!(ok, "{second}");
+    assert_eq!(summary(&second, "errors"), 0, "{second}");
+    assert_eq!(summary(&second, "held"), 1);
+    assert_eq!(second["errors"][0]["phase"], "parsing");
+    assert_eq!(second["errors"][0]["session_id"], SID);
+    assert_eq!(
+        second["errors"][0]["message"],
+        first["errors"][0]["message"]
+    );
+    assert_eq!(env.snapshot(), before);
+
+    fs::write(&source, transcript(40)).unwrap();
+    let repaired = env.ingest(&source, false);
+    assert_eq!(summary(&repaired, "updated"), 1, "{repaired}");
+    let settled = env.ingest(&source, false);
+    assert_eq!(summary(&settled, "skipped"), 1, "{settled}");
+    assert_eq!(summary(&settled, "held"), 0);
+}
+
+#[test]
+fn file_not_named_for_its_session_can_hold_another_one() {
+    const OTHER: &str = "55555555-5555-4555-8555-555555555555";
+    let env = Env::new();
+    let source = env
+        .projects()
+        .join("-home-example")
+        .join("transcript.jsonl");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, transcript(8)).unwrap();
+    env.ingest(&source, false);
+
+    fs::write(&source, transcript(2).replace(SID, OTHER)).unwrap();
+    let replaced = env.ingest(&source, false);
+    assert_eq!(summary(&replaced, "ingested"), 1, "{replaced}");
+    assert_eq!(summary(&replaced, "held"), 0);
+    assert_eq!(env.turns(OTHER).len(), 2);
+    assert_eq!(env.turns(SID).len(), 8);
+}
+
+#[test]
+fn turns_rebuilt_from_the_vault_are_replaced_by_the_source() {
+    let env = Env::new();
+    let mut body = transcript(3);
+    body.push_str(
+        &json!({
+            "type": "assistant", "sessionId": SID, "uuid": event_id(4),
+            "parentUuid": event_id(3), "isSidechain": false,
+            "cwd": "/home/example/workspace/project",
+            "timestamp": "2025-01-01T00:00:04.000Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "reading"},
+                {"type": "tool_use", "id": "toolu_1", "name": "Read",
+                 "input": {"file_path": "/home/example/a.txt"}}
+            ]}
+        })
+        .to_string(),
+    );
+    body.push('\n');
+    let source = env.source("-home-example-project", &body);
+    env.ingest(&source, false);
+    for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+        let _ = fs::remove_file(env.root().join(name));
+    }
+    let reindex = env
+        .secall()
+        .args(["reindex", "--from-vault", "--repair-missing-turns"])
+        .output()
+        .unwrap();
+    assert!(reindex.status.success(), "{reindex:?}");
+    let rebuilt = env.turns(SID);
+    assert_eq!(rebuilt.len(), 4);
+    env.db().update_session_notes(SID, Some("my note")).unwrap();
+
+    let healed = env.ingest(&source, false);
+    assert_eq!(summary(&healed, "updated"), 1, "{healed}");
+    assert_eq!(summary(&healed, "held"), 0);
+    let ids = |turns: &[(i64, i64, String)]| turns.iter().map(|t| t.0).collect::<Vec<_>>();
+    assert_eq!(ids(&env.turns(SID)), ids(&rebuilt));
+    assert_eq!(
+        env.count("SELECT count(*) FROM turns WHERE digest IS NULL"),
+        0
+    );
+    let settled = env.ingest(&source, false);
+    assert_eq!(summary(&settled, "skipped"), 1, "{settled}");
+
+    body.extend((5..=8).map(turn));
+    fs::write(&source, &body).unwrap();
+    let grown = env.ingest(&source, false);
+    assert_eq!(summary(&grown, "updated"), 1, "{grown}");
+    let turns = env.turns(SID);
+    assert_eq!(ids(&turns[..4]), ids(&rebuilt));
+    env.assert_indexed_once(SID, 8);
+    let notes: String = env
+        .db()
+        .conn()
+        .query_row("SELECT notes FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(notes, "my note");
 }
 
 fn codex_line(kind: &str, payload: Value, second: usize) -> String {
@@ -573,4 +703,73 @@ fn codex_session_keeps_turn_ids_until_it_changes() {
         ),
         1
     );
+}
+
+/// A Codex child thread starts with its own metadata and then a copy of the
+/// parent's, so the parser gives it the parent's ID.
+#[test]
+fn codex_child_thread_never_rewrites_its_parent() {
+    const CHILD: &str = "66666666-6666-4666-8666-666666666666";
+    let message = |text: &str, second| {
+        let role = if second % 2 == 1 { "user" } else { "assistant" };
+        let kind = if role == "user" {
+            "input_text"
+        } else {
+            "output_text"
+        };
+        codex_line(
+            "response_item",
+            json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]}),
+            second,
+        )
+    };
+    let parent_meta = codex_line(
+        "session_meta",
+        json!({"id": CODEX, "timestamp": "2026-04-05T10:00:00Z", "cwd": "/work/demo"}),
+        0,
+    );
+    let parent_body: String = (1..=6)
+        .map(|n| message(&format!("parent {n}"), n))
+        .collect();
+    let child_meta = codex_line(
+        "session_meta",
+        json!({"id": CHILD, "forked_from_id": CODEX, "timestamp": "2026-04-05T11:00:00Z",
+               "cwd": "/work/demo"}),
+        0,
+    );
+    let child_body: String = (1..=4).map(|n| message(&format!("child {n}"), n)).collect();
+
+    for sources_recorded in [true, false] {
+        let env = Env::new();
+        let sessions = env.root().join(".codex").join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let parent = sessions.join(format!("rollout-2026-04-05T10-00-00-{CODEX}.jsonl"));
+        let child = sessions.join(format!("rollout-2026-04-05T11-00-00-{CHILD}.jsonl"));
+        fs::write(&parent, format!("{parent_meta}{parent_body}")).unwrap();
+        env.ingest(&parent, false);
+        if !sources_recorded {
+            // As after an upgrade, before any source was recorded.
+            env.db()
+                .conn()
+                .execute_batch("DELETE FROM session_sources")
+                .unwrap();
+        }
+        let before = env.snapshot();
+        fs::write(&child, format!("{child_meta}{parent_meta}{child_body}")).unwrap();
+
+        for force in [false, true, false] {
+            let report = env.ingest(&child, force);
+            assert_eq!(summary(&report, "held"), 1, "{report}");
+            assert_eq!(summary(&report, "updated"), 0, "{report}");
+            let message = report["errors"][0]["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!("named for session {CHILD}")),
+                "{message}"
+            );
+            assert!(!message.contains("--force"), "{message}");
+            assert_eq!(env.snapshot(), before);
+        }
+        assert_eq!(env.turns(CODEX)[5].2, "parent 6");
+        assert_eq!(env.count("SELECT count(*) FROM sessions"), 1);
+    }
 }
