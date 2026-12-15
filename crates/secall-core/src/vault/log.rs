@@ -9,6 +9,7 @@ pub fn append_log(
     session: &Session,
     md_path: &Path,
     tz: chrono_tz::Tz,
+    action: &str,
 ) -> Result<()> {
     let log_path = vault_path.join("log.md");
 
@@ -25,7 +26,7 @@ pub fn append_log(
     let rel_path = md_path.to_string_lossy();
 
     let entry = format!(
-        "## [{date}] ingest | {agent} {project} 세션\n- session: {id_prefix}\n- turns: {turns}, tokens: {total_k}k\n- file: {rel_path}\n\n"
+        "## [{date}] {action} | {agent} {project} 세션\n- session: {id_prefix}\n- turns: {turns}, tokens: {total_k}k\n- file: {rel_path}\n\n"
     );
 
     let mut f = std::fs::OpenOptions::new()

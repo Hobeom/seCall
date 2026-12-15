@@ -117,6 +117,7 @@ pub struct StagedSession<'a> {
     pending: Option<tempfile::NamedTempFile>,
     previous: Option<tempfile::NamedTempFile>,
     journal: Option<JournalUndo>,
+    log_action: &'static str,
 }
 
 // index.md is rewritten; log.md only grows by one entry per publish.
@@ -155,7 +156,13 @@ impl StagedSession<'_> {
             .then(|| log.metadata())
             .transpose()?
             .map(|m| m.len());
-        let result = log::append_log(&self.vault.path, self.session, &self.relative, self.tz);
+        let result = log::append_log(
+            &self.vault.path,
+            self.session,
+            &self.relative,
+            self.tz,
+            self.log_action,
+        );
         // A failed write_all can also leave a partial entry.
         if let Ok(meta) = log.metadata() {
             if meta.is_file() && Some(meta.len()) != before {
@@ -246,8 +253,37 @@ impl Vault {
         tz: chrono_tz::Tz,
         fork: Option<&crate::ingest::SessionFork>,
     ) -> Result<StagedSession<'a>> {
+        self.stage(session, tz, fork, session_vault_path(session, tz), "ingest")
+    }
+
+    /// The vault file of an indexed session, relative to the vault root.
+    pub fn existing_note(&self, stored_rel: &str, session_id: &str) -> Option<PathBuf> {
+        let file = resolve_session_file(&self.path, stored_rel, session_id).ok()?;
+        Some(file.strip_prefix(&self.path).ok()?.to_path_buf())
+    }
+
+    /// Render an indexed session again. `note` is its current vault file: a
+    /// path derived from the new parse can differ, and would leave two notes.
+    pub fn stage_session_update<'a>(
+        &'a self,
+        session: &'a Session,
+        tz: chrono_tz::Tz,
+        fork: Option<&crate::ingest::SessionFork>,
+        note: Option<&Path>,
+    ) -> Result<StagedSession<'a>> {
+        let relative = note.map_or_else(|| session_vault_path(session, tz), Path::to_path_buf);
+        self.stage(session, tz, fork, relative, "update")
+    }
+
+    fn stage<'a>(
+        &'a self,
+        session: &'a Session,
+        tz: chrono_tz::Tz,
+        fork: Option<&crate::ingest::SessionFork>,
+        relative: PathBuf,
+        log_action: &'static str,
+    ) -> Result<StagedSession<'a>> {
         use std::io::Write;
-        let relative = session_vault_path(session, tz);
         let target = self.path.join(&relative);
         let dir = target
             .parent()
@@ -270,6 +306,7 @@ impl Vault {
             pending: Some(pending),
             previous,
             journal: None,
+            log_action,
         })
     }
 

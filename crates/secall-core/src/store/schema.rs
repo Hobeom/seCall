@@ -1,4 +1,29 @@
-pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+pub const CURRENT_SCHEMA_VERSION: u32 = 13;
+
+// The file a session was last indexed from. An unchanged size and mtime let
+// ingest skip the file without opening it. `held_sources` does the same for a
+// file that could not update its indexed session: it is reported again, not
+// parsed again.
+pub const CREATE_SESSION_SOURCES: &str = "
+CREATE TABLE IF NOT EXISTS session_sources (
+    session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    source_path TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    mtime_ns    INTEGER,
+    turn_count  INTEGER NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_sources_path ON session_sources(source_path);
+CREATE TABLE IF NOT EXISTS held_sources (
+    source_path TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    size        INTEGER NOT NULL,
+    mtime_ns    INTEGER,
+    phase       TEXT NOT NULL,
+    message     TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+";
 
 // The child may arrive before the parent. Only the child's existence is mandatory.
 pub const CREATE_CLAUDE_FORKS: &str = "
@@ -63,6 +88,8 @@ CREATE TABLE IF NOT EXISTS turns (
     thinking    TEXT,
     tokens_in   INTEGER DEFAULT 0,
     tokens_out  INTEGER DEFAULT 0,
+    digest        TEXT,
+    output_digest TEXT,
     UNIQUE(session_id, turn_index)
 );
 ";

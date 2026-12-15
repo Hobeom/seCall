@@ -398,15 +398,24 @@ pub fn fallback_session_id(stem: &str) -> String {
     let groups: Vec<&str> = rest.split('-').collect();
     if groups.len() >= 5 {
         let tail = &groups[groups.len() - 5..];
-        let is_uuid = [8usize, 4, 4, 4, 12]
-            .iter()
-            .zip(tail.iter())
-            .all(|(&len, g)| g.len() == len && g.bytes().all(|b| b.is_ascii_hexdigit()));
-        if is_uuid {
+        if is_uuid_groups(tail) {
             return tail.join("-");
         }
     }
     rest.to_string()
+}
+
+fn is_uuid_groups(groups: &[&str]) -> bool {
+    groups.len() == 5
+        && [8usize, 4, 4, 4, 12]
+            .iter()
+            .zip(groups)
+            .all(|(&len, g)| g.len() == len && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// True for the 8-4-4-4-12 hex form agents use as a session ID.
+pub fn is_uuid(s: &str) -> bool {
+    is_uuid_groups(&s.split('-').collect::<Vec<_>>())
 }
 
 /// Convert a serde_json::Value to String — strings pass through, others serialize to JSON.

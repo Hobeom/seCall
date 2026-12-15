@@ -257,21 +257,24 @@ pub async fn run_with_progress(args: SyncArgs, sink: &dyn ProgressSink) -> Resul
     eprintln!("Ingesting local sessions...");
     sink.message("Ingesting local sessions...").await;
     let ingest_result = run_auto_ingest(&config, &db, no_semantic, no_embed, sink).await?;
-    eprintln!(
-        "  -> {} ingested, {} skipped, {} errors.",
-        ingest_result.ingested, ingest_result.skipped, ingest_result.errors
+    let ingest_summary = format!(
+        "-> {} ingested, {} updated, {} skipped, {} held, {} errors.",
+        ingest_result.ingested,
+        ingest_result.updated,
+        ingest_result.skipped,
+        ingest_result.held,
+        ingest_result.errors
     );
-    sink.message(&format!(
-        "-> {} ingested, {} skipped, {} errors.",
-        ingest_result.ingested, ingest_result.skipped, ingest_result.errors
-    ))
-    .await;
+    eprintln!("  {ingest_summary}");
+    sink.message(&ingest_summary).await;
     outcome.ingested = ingest_result.ingested;
     sink.phase_complete(
         "ingest",
         Some(serde_json::json!({
             "ingested": ingest_result.ingested,
+            "updated": ingest_result.updated,
             "skipped": ingest_result.skipped,
+            "held": ingest_result.held,
             "errors": ingest_result.errors,
         })),
     )
@@ -360,7 +363,8 @@ pub async fn run_with_progress(args: SyncArgs, sink: &dyn ProgressSink) -> Resul
     // === Phase 3.7: Graph 증분 (새 세션 → graph 노드/엣지 추가) ===
     // 본 task(P33-07)는 신규 세션 자체 노드 + 출엣지만 증분 추가한다.
     // cross-session 엣지(same_project, same_day)는 별도로 `secall graph build`를 실행해야 한다.
-    if !no_graph && !ingest_result.new_session_ids.is_empty() {
+    let graph_sessions = ingest_result.changed_session_ids();
+    if !no_graph && !graph_sessions.is_empty() {
         sink.phase_start("graph").await;
         eprintln!("Updating knowledge graph (incremental)...");
         sink.message("Updating knowledge graph (incremental)...")
@@ -368,7 +372,7 @@ pub async fn run_with_progress(args: SyncArgs, sink: &dyn ProgressSink) -> Resul
         match secall_core::graph::extract::extract_for_sessions(
             &db,
             &config.vault.path,
-            &ingest_result.new_session_ids,
+            &graph_sessions,
         ) {
             Ok(report) => {
                 eprintln!(
@@ -554,15 +558,7 @@ async fn run_auto_ingest(
     paths.extend(find_gemini_sessions(None)?);
 
     if paths.is_empty() {
-        return Ok(IngestStats {
-            ingested: 0,
-            skipped: 0,
-            errors: 0,
-            skipped_min_turns: 0,
-            hook_failures: 0,
-            new_session_ids: Vec::new(),
-            error_details: Vec::new(),
-        });
+        return Ok(IngestStats::default());
     }
 
     let vault = Vault::new(config.vault.path.clone());

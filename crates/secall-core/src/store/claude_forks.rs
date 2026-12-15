@@ -20,6 +20,10 @@ impl Database {
                 return Ok(());
             }
         }
+        // A session that grew is saved again. Its earlier boundaries are in the
+        // new set too, and a late tool result gives them a new digest.
+        self.conn()
+            .execute("DELETE FROM claude_sources WHERE session_id = ?1", [id])?;
         let mut insert = self.conn().prepare(
             "INSERT INTO claude_sources(session_id, turn_count, anchor_uuid, digest)
              VALUES (?1, ?2, ?3, ?4)",

@@ -8,6 +8,8 @@ use secall_core::{
             detect_parser, find_claude_sessions, find_codex_sessions, find_gemini_sessions,
             find_sessions_for_cwd,
         },
+        duplicates::{resolve_duplicates, Duplicate},
+        growth::{claim, plan, History, SourceCheck, SourceStat},
         AgentKind, SessionFork,
     },
     jobs::ProgressSink,
@@ -45,11 +47,16 @@ pub struct IngestArgs {
 #[derive(Debug, Default, serde::Serialize)]
 pub struct IngestOutcome {
     pub ingested: usize,
+    /// Indexed sessions that were updated in place.
+    pub updated: usize,
     pub skipped: usize,
     pub errors: usize,
+    /// Sources that no longer extend their indexed session and were left alone.
+    pub held: usize,
     pub skipped_min_turns: usize,
     pub hook_failures: usize,
     pub new_session_ids: Vec<String>,
+    pub updated_session_ids: Vec<String>,
     /// auto_graph로 추가된 graph 노드 수 (auto_graph=true 시에만 Some)
     pub graph_nodes_added: Option<usize>,
     /// auto_graph로 추가된 graph 엣지 수 (auto_graph=true 시에만 Some)
@@ -64,7 +71,7 @@ pub struct IngestError {
     pub message: String,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IngestPhase {
     Detection,
@@ -74,14 +81,87 @@ pub enum IngestPhase {
     Indexing,
 }
 
+impl IngestPhase {
+    const PARSING: &'static str = "parsing";
+    const DUPLICATE_CHECK: &'static str = "duplicate_check";
+
+    /// A remembered rejection comes from one of two phases.
+    fn of_held(stored: &str) -> Self {
+        if stored == Self::PARSING {
+            Self::Parsing
+        } else {
+            Self::DuplicateCheck
+        }
+    }
+
+    fn for_held(self) -> &'static str {
+        match self {
+            Self::Parsing => Self::PARSING,
+            _ => Self::DUPLICATE_CHECK,
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct IngestStats {
     pub ingested: usize,
+    /// Indexed sessions that were updated in place: they grew, or `--force`
+    /// rewrote them.
+    pub updated: usize,
     pub skipped: usize,
     pub errors: usize,
+    /// Sources that no longer extend their indexed session and were left
+    /// alone. Each one has an entry in `error_details`.
+    pub held: usize,
     pub skipped_min_turns: usize,
     pub hook_failures: usize,
     pub new_session_ids: Vec<String>,
+    pub updated_session_ids: Vec<String>,
     pub error_details: Vec<IngestError>,
+}
+
+impl IngestStats {
+    /// New and updated sessions: the ones whose vault note changed.
+    pub fn changed_session_ids(&self) -> Vec<String> {
+        [&self.new_session_ids[..], &self.updated_session_ids[..]].concat()
+    }
+
+    fn fail(&mut self, path: &Path, phase: IngestPhase, error: impl std::fmt::Display) {
+        self.error_details.push(IngestError {
+            path: path.display().to_string(),
+            session_id: None,
+            phase,
+            message: error.to_string(),
+        });
+        self.errors += 1;
+    }
+
+    fn fail_session(&mut self, id: &str, phase: IngestPhase, error: impl std::fmt::Display) {
+        self.error_details.push(IngestError {
+            path: String::new(),
+            session_id: Some(id.to_owned()),
+            phase,
+            message: error.to_string(),
+        });
+        self.errors += 1;
+    }
+
+    /// Report a source that was left alone. It does not count as an error.
+    fn hold(
+        &mut self,
+        path: String,
+        session_id: Option<String>,
+        phase: IngestPhase,
+        message: String,
+    ) {
+        self.error_details.push(IngestError {
+            path,
+            session_id,
+            phase,
+            message,
+        });
+        self.held += 1;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -138,14 +218,22 @@ pub async fn run(
     match format {
         OutputFormat::Text => {
             if stats.ingested > 0
+                || stats.updated > 0
                 || stats.skipped > 0
                 || stats.errors > 0
+                || stats.held > 0
                 || stats.skipped_min_turns > 0
             {
                 eprintln!(
                     "\nSummary: {} ingested, {} skipped (duplicate), {} errors",
                     stats.ingested, stats.skipped, stats.errors
                 );
+                if stats.updated > 0 {
+                    eprintln!("         {} updated", stats.updated);
+                }
+                if stats.held > 0 {
+                    eprintln!("         {} held (source rewritten)", stats.held);
+                }
                 if stats.skipped_min_turns > 0 {
                     eprintln!(
                         "         {} skipped (too few turns)",
@@ -169,8 +257,10 @@ pub async fn run(
             let summary = serde_json::json!({
                 "summary": {
                     "ingested": stats.ingested,
+                    "updated": stats.updated,
                     "skipped": stats.skipped,
                     "errors": stats.errors,
+                    "held": stats.held,
                     "skipped_min_turns": stats.skipped_min_turns,
                 },
                 "errors": stats.error_details,
@@ -182,16 +272,17 @@ pub async fn run(
         }
     }
 
-    if stats.ingested == 0 && stats.errors > 0 {
+    if stats.ingested + stats.updated == 0 && stats.errors > 0 {
         return Err(anyhow!("all sessions failed"));
     }
 
     // auto_graph: 신규 세션을 graph에 증분 추가
-    if auto_graph && !stats.new_session_ids.is_empty() {
+    let graph_sessions = stats.changed_session_ids();
+    if auto_graph && !graph_sessions.is_empty() {
         match secall_core::graph::extract::extract_for_sessions(
             &db,
             &config.vault.path,
-            &stats.new_session_ids,
+            &graph_sessions,
         ) {
             Ok(report) => {
                 eprintln!(
@@ -276,31 +367,37 @@ pub async fn run_with_progress(args: IngestArgs, sink: &dyn ProgressSink) -> Res
     )
     .await?;
     sink.message(&format!(
-        "{} ingested, {} skipped, {} errors.",
-        stats.ingested, stats.skipped, stats.errors
+        "{} ingested, {} updated, {} skipped, {} held, {} errors.",
+        stats.ingested, stats.updated, stats.skipped, stats.held, stats.errors
     ))
     .await;
     sink.phase_complete(
         "parse_and_insert",
         Some(serde_json::json!({
             "ingested": stats.ingested,
+            "updated": stats.updated,
             "skipped": stats.skipped,
+            "held": stats.held,
             "errors": stats.errors,
         })),
     )
     .await;
 
-    if stats.ingested == 0 && stats.errors > 0 {
+    if stats.ingested + stats.updated == 0 && stats.errors > 0 {
         return Err(anyhow!("all sessions failed"));
     }
 
+    let graph_sessions = stats.changed_session_ids();
     let mut outcome = IngestOutcome {
         ingested: stats.ingested,
+        updated: stats.updated,
         skipped: stats.skipped,
         errors: stats.errors,
+        held: stats.held,
         skipped_min_turns: stats.skipped_min_turns,
         hook_failures: stats.hook_failures,
         new_session_ids: stats.new_session_ids,
+        updated_session_ids: stats.updated_session_ids,
         graph_nodes_added: None,
         graph_edges_added: None,
     };
@@ -313,12 +410,12 @@ pub async fn run_with_progress(args: IngestArgs, sink: &dyn ProgressSink) -> Res
     }
 
     // ── graph phase (auto_graph) ──
-    if auto_graph && !outcome.new_session_ids.is_empty() {
+    if auto_graph && !graph_sessions.is_empty() {
         sink.phase_start("graph").await;
         match secall_core::graph::extract::extract_for_sessions(
             &db,
             &config.vault.path,
-            &outcome.new_session_ids,
+            &graph_sessions,
         ) {
             Ok(report) => {
                 sink.message(&format!(
@@ -370,18 +467,14 @@ pub async fn ingest_sessions(
     format: &OutputFormat,
     sink: Option<&dyn ProgressSink>,
 ) -> Result<IngestStats> {
-    let mut ingested = 0usize;
-    let mut skipped = 0usize;
-    let mut errors = 0usize;
-    let mut skipped_min_turns = 0usize;
-    let mut hook_failures = 0usize;
-    let mut new_session_ids: Vec<String> = Vec::new();
-    let mut error_details: Vec<IngestError> = Vec::new();
+    let mut stats = IngestStats::default();
 
     // BM25/vault 완료 후 벡터 임베딩을 일괄 처리하기 위한 수집 목록.
     let mut vector_tasks: Vec<secall_core::ingest::Session> = Vec::new();
 
     let compiled_rules = compile_classification_rules(config)?;
+
+    let paths = drop_duplicate_copies(paths, &mut stats);
 
     let total_paths = paths.len();
     for (path_idx, session_path) in paths.iter().enumerate() {
@@ -393,15 +486,7 @@ pub async fn ingest_sessions(
                     path_idx, total_paths
                 ))
                 .await;
-                return Ok(IngestStats {
-                    ingested,
-                    skipped,
-                    errors,
-                    skipped_min_turns,
-                    hook_failures,
-                    new_session_ids,
-                    error_details,
-                });
+                return Ok(stats);
             }
             if total_paths > 0 {
                 s.progress((path_idx as f32) / (total_paths as f32)).await;
@@ -417,14 +502,8 @@ pub async fn ingest_sessions(
             format,
             min_turns,
             force,
-            &mut ingested,
-            &mut skipped,
-            &mut errors,
-            &mut skipped_min_turns,
-            &mut new_session_ids,
+            &mut stats,
             &mut vector_tasks,
-            &mut error_details,
-            &mut hook_failures,
         );
     }
 
@@ -443,21 +522,13 @@ pub async fn ingest_sessions(
             db,
             engine,
             &vector_tasks,
-            &mut error_details,
-            &mut errors,
+            &mut stats.error_details,
+            &mut stats.errors,
             sink,
         )
         .await;
         if cancelled {
-            return Ok(IngestStats {
-                ingested,
-                skipped,
-                errors,
-                skipped_min_turns,
-                hook_failures,
-                new_session_ids,
-                error_details,
-            });
+            return Ok(stats);
         }
         // P47 — embed 단계 끝나면 Ollama embedding 모델을 즉시 unload
         unload_ollama_embed_model(config).await;
@@ -468,33 +539,52 @@ pub async fn ingest_sessions(
         && config.graph.semantic_backend != "disabled"
         && config.embedding.backend != "none"
         && !no_semantic
-        && !new_session_ids.is_empty();
+        && !stats.new_session_ids.is_empty();
     if semantic_enabled {
         // 임베딩 모델 unload — P37 Task 01: helper 로 분리하여 graph::run_rebuild 와 공유
         unload_embedding_model_if_needed(config).await;
-        let cancelled = extract_semantic_edges_batch(config, db, &new_session_ids, sink).await;
-        if cancelled {
-            return Ok(IngestStats {
-                ingested,
-                skipped,
-                errors,
-                skipped_min_turns,
-                hook_failures,
-                new_session_ids,
-                error_details,
-            });
-        }
+        extract_semantic_edges_batch(config, db, &stats.new_session_ids, sink).await;
     }
 
-    Ok(IngestStats {
-        ingested,
-        skipped,
-        errors,
-        skipped_min_turns,
-        hook_failures,
-        new_session_ids,
-        error_details,
-    })
+    Ok(stats)
+}
+
+/// The same session can be in two files after its project folder moved.
+/// Keep the longest copy and report one that is not a prefix of it.
+fn drop_duplicate_copies(paths: Vec<PathBuf>, stats: &mut IngestStats) -> Vec<PathBuf> {
+    // Only these agents name a transcript after its session. Other files can
+    // share a name, such as two exports called `conversations.json`.
+    let names_its_session = |path: &Path| {
+        detect_parser(path).is_ok_and(|parser| {
+            matches!(
+                parser.agent_kind(),
+                AgentKind::ClaudeCode | AgentKind::Codex
+            )
+        })
+    };
+    let (paths, duplicates) = resolve_duplicates(paths, fast_dedup_key, names_its_session);
+    for duplicate in duplicates {
+        match duplicate {
+            Duplicate::Superseded { path, by } => {
+                tracing::debug!(path = %path.display(), by = %by.display(), "skipping older copy");
+                stats.skipped += 1;
+            }
+            Duplicate::Diverged {
+                path,
+                longest,
+                offset,
+            } => stats.hold(
+                path.display().to_string(),
+                None,
+                IngestPhase::DuplicateCheck,
+                format!(
+                    "differs from the longer copy {} at byte {offset}; not ingested",
+                    longest.display()
+                ),
+            ),
+        }
+    }
+    paths
 }
 
 /// 분류 규칙(`config.ingest.classification.rules`)을 한 번만 컴파일.
@@ -560,8 +650,8 @@ fn uses_multi_session_path(kind: AgentKind) -> bool {
 
 /// 단일 경로의 detect/parse/ingest_single_session 처리.
 ///
-/// ClaudeAi/ChatGpt/GeminiWeb 는 `parse_all()` 1:N 경로, 그 외는 filename-stem
-/// 힌트로 중복 체크 후 `parse()` 1:1 경로. 카운터/에러 누적 모두 `&mut` 로 받음.
+/// ClaudeAi/ChatGpt/GeminiWeb 는 `parse_all()` 1:N 경로, 그 외는 저장된 source
+/// 상태(size/mtime)로 변경 여부를 확인한 뒤 `parse()` 1:1 경로.
 #[allow(clippy::too_many_arguments)]
 fn ingest_path(
     config: &Config,
@@ -573,27 +663,15 @@ fn ingest_path(
     format: &OutputFormat,
     min_turns: usize,
     force: bool,
-    ingested: &mut usize,
-    skipped: &mut usize,
-    errors: &mut usize,
-    skipped_min_turns: &mut usize,
-    new_session_ids: &mut Vec<String>,
+    stats: &mut IngestStats,
     vector_tasks: &mut Vec<secall_core::ingest::Session>,
-    error_details: &mut Vec<IngestError>,
-    hook_failures: &mut usize,
 ) {
     // detect_parser()를 한 번 호출 — 포맷 탐지와 라우팅을 동시에 결정
     let parser = match detect_parser(session_path) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(path = %session_path.display(), error = %e, "failed to detect session format");
-            error_details.push(IngestError {
-                path: session_path.display().to_string(),
-                session_id: None,
-                phase: IngestPhase::Detection,
-                message: e.to_string(),
-            });
-            *errors += 1;
+            stats.fail(session_path, IngestPhase::Detection, e);
             return;
         }
     };
@@ -618,80 +696,73 @@ fn ingest_path(
                         vault,
                         session,
                         None,
+                        None,
                         format,
                         min_turns,
                         force,
-                        ingested,
-                        skipped,
-                        errors,
-                        skipped_min_turns,
-                        new_session_ids,
+                        stats,
                         vector_tasks,
-                        error_details,
-                        hook_failures,
                     );
                 }
             }
             Err(e) => {
                 tracing::warn!(path = %session_path.display(), error = %e, "failed to parse multi-session file");
-                error_details.push(IngestError {
-                    path: session_path.display().to_string(),
-                    session_id: None,
-                    phase: IngestPhase::Parsing,
-                    message: e.to_string(),
-                });
-                *errors += 1;
+                stats.fail(session_path, IngestPhase::Parsing, e);
             }
         }
         return;
     }
 
-    // 1:1 파서: filename-stem 힌트로 빠른 중복 체크 (--force 시 스킵)
-    // codex 는 `rollout-` prefix 를 벗긴 id 로 저장되므로 힌트도 정규화한다.
-    // Defer replacing an open session until its parsed ID and fork boundary
-    // have been checked. A filename hint alone is not proof of identity.
-    let mut refresh_open = None;
-    if !force {
-        let session_id_owned = fast_dedup_key(session_path);
-        let session_id_hint = session_id_owned.as_str();
-
-        match db.session_exists(session_id_hint) {
-            Ok(true) => {
-                // 오픈 세션(end_time IS NULL)이면 파일이 변경됐을 수 있으므로 재인제스트
-                match db.is_session_open(session_id_hint) {
-                    Ok(true) => {
-                        refresh_open = Some(session_id_hint.to_owned());
-                        tracing::debug!(session = session_id_hint, "re-ingesting open session");
-                    }
-                    Ok(false) => {
-                        *skipped += 1;
-                        return;
-                    }
-                    Err(e) => {
-                        tracing::warn!(session = session_id_hint, "open check failed: {}", e);
-                        *skipped += 1;
-                        return;
-                    }
-                }
-            }
-            Ok(false) => {}
+    // Take the stat before parsing. If the file grows in between, the next
+    // run sees a size that differs from the stored one and parses it again.
+    let source = SourceStat::read(session_path).ok();
+    let id_hint = fast_dedup_key(session_path);
+    if let Some(stat) = source.as_ref().filter(|_| !force) {
+        let known = db.find_held_source(&stat.path).and_then(|held| {
+            let stored = db.find_session_source(&stat.path, &id_hint)?;
+            Ok((held, stored))
+        });
+        let (held, stored) = match known {
+            Ok(known) => known,
             Err(e) => {
                 tracing::warn!(path = %session_path.display(), error = %e, "DB check failed, skipping");
-                error_details.push(IngestError {
-                    path: session_path.display().to_string(),
-                    session_id: None,
-                    phase: IngestPhase::DuplicateCheck,
-                    message: e.to_string(),
-                });
-                *errors += 1;
+                stats.fail(session_path, IngestPhase::DuplicateCheck, e);
                 return;
             }
+        };
+        if let Some(held) = held.filter(|held| held.is_unchanged(stat)) {
+            stats.hold(
+                stat.path.clone(),
+                Some(held.session_id),
+                IngestPhase::of_held(&held.phase),
+                held.message,
+            );
+            return;
+        }
+        match stored.map(|stored| (stored.check(stat, &id_hint), stored)) {
+            Some((SourceCheck::Unchanged | SourceCheck::OlderCopy, _)) => {
+                stats.skipped += 1;
+                return;
+            }
+            Some((SourceCheck::Truncated, stored)) => {
+                stats.hold(
+                    session_path.display().to_string(),
+                    Some(stored.session_id),
+                    IngestPhase::DuplicateCheck,
+                    format!(
+                        "source shrank from {} to {} bytes; kept the indexed session \
+                         (use --force to rewrite it in place)",
+                        stored.size, stat.size
+                    ),
+                );
+                return;
+            }
+            Some((SourceCheck::Changed, _)) | None => {}
         }
     }
 
     match parser.parse_with_lineage(session_path) {
         Ok((session, fork)) => {
-            let force = force || refresh_open.as_deref() == Some(session.id.as_str());
             ingest_single_session(
                 config,
                 compiled_rules,
@@ -700,29 +771,48 @@ fn ingest_path(
                 vault,
                 session,
                 fork,
+                source.as_ref(),
                 format,
                 min_turns,
                 force,
-                ingested,
-                skipped,
-                errors,
-                skipped_min_turns,
-                new_session_ids,
+                stats,
                 vector_tasks,
-                error_details,
-                hook_failures,
             );
         }
         Err(e) => {
             tracing::warn!(path = %session_path.display(), error = %e, "failed to parse session file");
-            error_details.push(IngestError {
-                path: session_path.display().to_string(),
-                session_id: None,
-                phase: IngestPhase::Parsing,
-                message: e.to_string(),
-            });
-            *errors += 1;
+            let message = e.to_string();
+            if let Some(stat) = &source {
+                let indexed = db
+                    .find_session_source(&stat.path, &id_hint)
+                    .ok()
+                    .flatten()
+                    .map(|stored| stored.session_id)
+                    .or_else(|| {
+                        db.session_exists(&id_hint)
+                            .is_ok_and(|exists| exists)
+                            .then_some(id_hint)
+                    });
+                if let Some(session_id) = indexed {
+                    remember_held(db, stat, &session_id, IngestPhase::Parsing, &message);
+                }
+            }
+            stats.fail(session_path, IngestPhase::Parsing, message);
         }
+    }
+}
+
+/// Remember a file that could not update its indexed session. The next run
+/// reports it again from this record and does not parse it.
+fn remember_held(
+    db: &Database,
+    stat: &SourceStat,
+    session_id: &str,
+    phase: IngestPhase,
+    message: &str,
+) {
+    if let Err(e) = db.save_held_source(stat, session_id, phase.for_held(), message) {
+        tracing::warn!(path = stat.path.as_str(), error = %e, "failed to record held source");
     }
 }
 
@@ -1010,6 +1100,9 @@ pub(crate) fn apply_classification(
 }
 
 /// 단일 Session을 vault + BM25 + 벡터 목록에 ingest
+///
+/// A session that is already indexed is updated in place: its row, the IDs
+/// of its turns and everything the user attached to it stay.
 #[allow(clippy::too_many_arguments)]
 fn ingest_single_session(
     config: &Config,
@@ -1019,17 +1112,12 @@ fn ingest_single_session(
     vault: &Vault,
     mut session: secall_core::ingest::Session,
     fork: Option<SessionFork>,
+    source: Option<&SourceStat>,
     format: &OutputFormat,
     min_turns: usize,
     force: bool,
-    ingested: &mut usize,
-    skipped: &mut usize,
-    errors: &mut usize,
-    skipped_min_turns: &mut usize,
-    new_session_ids: &mut Vec<String>,
+    stats: &mut IngestStats,
     vector_tasks: &mut Vec<secall_core::ingest::Session>,
-    error_details: &mut Vec<IngestError>,
-    hook_failures: &mut usize,
 ) {
     // P49: TMPDIR / secall 자기참조 노이즈 세션 차단
     if let Some(reason) = secall_core::ingest::is_noise_session(&session) {
@@ -1039,13 +1127,13 @@ fn ingest_single_session(
             reason = reason,
             "skipping noise session"
         );
-        *skipped += 1;
+        stats.skipped += 1;
         return;
     }
 
     // 턴 수 필터 — min_turns > 0 이면 짧은 세션 skip
     if min_turns > 0 && session.turns.len() < min_turns {
-        *skipped_min_turns += 1;
+        stats.skipped_min_turns += 1;
         return;
     }
 
@@ -1070,84 +1158,111 @@ fn ingest_single_session(
     let index = match db.begin_session_index() {
         Ok(index) => index,
         Err(e) => {
-            error_details.push(IngestError {
-                path: String::new(),
-                session_id: Some(session.id.clone()),
-                phase: IngestPhase::Indexing,
-                message: e.to_string(),
-            });
-            *errors += 1;
+            stats.fail_session(&session.id, IngestPhase::Indexing, e);
             return;
         }
     };
     let mut fork = fork;
-    if let Some(SessionFork::Claude(source)) = &mut fork {
-        if let Err(e) = db.prepare_claude_fork(&mut session, source) {
-            error_details.push(IngestError {
-                path: String::new(),
-                session_id: Some(session.id.clone()),
-                phase: IngestPhase::DuplicateCheck,
-                message: e.to_string(),
-            });
-            *errors += 1;
+    if let Some(SessionFork::Claude(claude)) = &mut fork {
+        if let Err(e) = db.prepare_claude_fork(&mut session, claude) {
+            let indexed = db.session_exists(&session.id).is_ok_and(|exists| exists);
+            // The record must outlive the indexing transaction.
+            drop(index);
+            let message = e.to_string();
+            if let Some(stat) = source.filter(|_| indexed) {
+                remember_held(db, stat, &session.id, IngestPhase::DuplicateCheck, &message);
+            }
+            stats.fail_session(&session.id, IngestPhase::DuplicateCheck, message);
             return;
         }
     }
 
-    // 실제 session.id 기준 중복 체크 (--force 시 기존 데이터 삭제 후 재삽입)
-    // compact 후 turn 수가 크게 증가한 경우 자동 재인제스트
-    let replace = match db.session_exists(&session.id) {
-        Ok(true) if !force => {
-            // DB turn 수와 파싱된 turn 수 비교 — compact 이후 turn 누락 감지
-            let db_turn_count = match db.count_turns_for_session(&session.id) {
-                Ok(count) => count,
-                Err(e) => {
-                    tracing::warn!(session = &session.id, error = %e, "failed to count turns, skipping");
-                    *skipped += 1;
-                    return;
-                }
-            };
-            if session.turns.len() > db_turn_count + 10 && session.turns.len() > db_turn_count * 2 {
-                tracing::info!(
-                    session = &session.id,
-                    db_turns = db_turn_count,
-                    parsed_turns = session.turns.len(),
-                    "re-ingesting session with significantly more turns"
-                );
-                true
-            } else {
-                *skipped += 1;
-                return;
-            }
-        }
-        Ok(true) => true,
-        Ok(false) => false,
+    // Compare with the indexed turns after the fork step: it drops the turns
+    // another session owns and renumbers the rest, as the stored rows are.
+    let stored = match db.stored_session(&session.id) {
+        Ok(stored) => stored,
         Err(e) => {
             tracing::warn!(session = &session.id, error = %e, "DB check failed, skipping");
-            error_details.push(IngestError {
-                path: String::new(),
-                session_id: Some(session.id.clone()),
-                phase: IngestPhase::DuplicateCheck,
-                message: e.to_string(),
-            });
-            *errors += 1;
+            stats.fail_session(&session.id, IngestPhase::DuplicateCheck, e);
             return;
         }
     };
+    let mut delta = None;
+    let mut note = None;
+    if let Some(stored) = stored {
+        let history = if force {
+            History::Overwrite
+        } else if stored.rebuilt {
+            History::Rebuilt
+        } else {
+            History::Proven
+        };
+        let rejection = source.and_then(|stat| {
+            let id_hint = fast_dedup_key(Path::new(&stat.path));
+            claim(stat, &id_hint, &session.id, stored.source.as_ref()).err()
+        });
+        // A session indexed before sources were recorded may have come from
+        // this very file, so let the turns decide unless `--force` skips them.
+        let planned = match rejection {
+            Some(rejection) if force || stored.source.is_some() => Err(rejection.to_string()),
+            rejection => plan(&stored.turns, &session.turns, history).map_err(|rewrite| {
+                rejection.map_or_else(|| rewrite.to_string(), |r| r.to_string())
+            }),
+        };
+        let changes = match planned {
+            Ok(changes) => changes,
+            Err(message) => {
+                tracing::warn!(session = &session.id, reason = %message, "holding source");
+                drop(index);
+                if let Some(stat) = source {
+                    remember_held(db, stat, &session.id, IngestPhase::DuplicateCheck, &message);
+                }
+                stats.hold(
+                    source.map(|s| s.path.clone()).unwrap_or_default(),
+                    Some(session.id.clone()),
+                    IngestPhase::DuplicateCheck,
+                    message,
+                );
+                return;
+            }
+        };
+        if changes.is_unchanged() && !force {
+            let saved = index.finish(&session.id, || {
+                if !changes.adopted.is_empty() {
+                    engine.update_session_bm25(db, &session, &changes, false)?;
+                }
+                save_source_state(db, &session, fork.as_ref(), source)
+            });
+            match saved {
+                Ok(()) => stats.skipped += 1,
+                Err(e) => stats.fail_session(&session.id, IngestPhase::Indexing, e),
+            }
+            return;
+        }
+        // The note is rendered from the parse, which knows nothing of what
+        // the user changed since the first ingest.
+        if let Some(session_type) = stored.session_type {
+            session.session_type = session_type;
+        }
+        session.archived = stored.archived;
+        session.archived_at = stored.archived_at;
+        note = stored
+            .vault_path
+            .and_then(|rel| vault.existing_note(&rel, &session.id));
+        delta = Some(changes);
+    }
 
     // Stage the vault output before touching the existing session.
     let tz = config.timezone();
-    let mut staged = match vault.stage_session_with_fork(&session, tz, fork.as_ref()) {
+    let staged = match &delta {
+        Some(_) => vault.stage_session_update(&session, tz, fork.as_ref(), note.as_deref()),
+        None => vault.stage_session_with_fork(&session, tz, fork.as_ref()),
+    };
+    let mut staged = match staged {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(session = &session.id, error = %e, "vault write failed");
-            error_details.push(IngestError {
-                path: String::new(),
-                session_id: Some(session.id.clone()),
-                phase: IngestPhase::VaultWrite,
-                message: e.to_string(),
-            });
-            *errors += 1;
+            stats.fail_session(&session.id, IngestPhase::VaultWrite, e);
             return;
         }
     };
@@ -1156,17 +1271,20 @@ fn ingest_single_session(
     let vault_path_str = rel_path.to_string_lossy().to_string();
 
     let mut phase = IngestPhase::Indexing;
-    let bm25_result = index.finish(&session.id, replace, || {
-        let stats = engine.index_session_bm25(db, &session)?;
-        db.update_session_vault_path(&session.id, &vault_path_str)?;
-        if let Some(SessionFork::Claude(source)) = &fork {
-            db.save_claude_source(&session.id, source)?;
+    let bm25_result = index.finish(&session.id, || {
+        let index_stats = match &delta {
+            Some(delta) => engine.update_session_bm25(db, &session, delta, force)?,
+            None => engine.index_session_bm25(db, &session)?,
+        };
+        if note.is_none() {
+            db.update_session_vault_path(&session.id, &vault_path_str)?;
         }
+        save_source_state(db, &session, fork.as_ref(), source)?;
         if let Err(e) = staged.publish() {
             phase = IngestPhase::VaultWrite;
             return Err(e.into());
         }
-        Ok(stats)
+        Ok(index_stats)
     });
 
     let index_stats = match bm25_result {
@@ -1176,27 +1294,27 @@ fn ingest_single_session(
             if let Err(restore_err) = staged.rollback() {
                 tracing::warn!(error = %restore_err, "failed to restore vault file");
             }
-            error_details.push(IngestError {
-                path: String::new(),
-                session_id: Some(session.id.clone()),
-                phase,
-                message: e.to_string(),
-            });
-            *errors += 1;
+            stats.fail_session(&session.id, phase, e);
             return;
         }
     };
 
     drop(staged);
     let abs_path = config.vault.path.join(&rel_path);
-    print_ingest_result(&session, &abs_path, &index_stats, format);
-    *ingested += 1;
-    new_session_ids.push(session.id.clone());
+    let updated = delta.is_some();
+    print_ingest_result(&session, &abs_path, &index_stats, updated, format);
+    if updated {
+        stats.updated += 1;
+        stats.updated_session_ids.push(session.id.clone());
+    } else {
+        stats.ingested += 1;
+        stats.new_session_ids.push(session.id.clone());
+    }
 
     if let Err(e) = run_post_ingest_hook(config, &session, &abs_path, tz) {
         let short = short_id(&session.id);
         tracing::warn!(session = short.as_str(), error = %e, "post-ingest hook failed");
-        *hook_failures += 1;
+        stats.hook_failures += 1;
     }
 
     // 3. 벡터 임베딩을 위해 수집 (skip_embed_types에 포함된 session_type은 제외)
@@ -1208,6 +1326,22 @@ fn ingest_single_session(
     if !skip_embed {
         vector_tasks.push(session);
     }
+}
+
+/// Record what the next run compares against, in the indexing transaction.
+fn save_source_state(
+    db: &Database,
+    session: &secall_core::ingest::Session,
+    fork: Option<&SessionFork>,
+    source: Option<&SourceStat>,
+) -> secall_core::Result<()> {
+    if let Some(SessionFork::Claude(claude)) = fork {
+        db.save_claude_source(&session.id, claude)?;
+    }
+    if let Some(stat) = source {
+        db.save_session_source(&session.id, stat, session.turns.len())?;
+    }
+    Ok(())
 }
 
 fn collect_paths(path: Option<&str>, auto: bool, cwd: Option<&Path>) -> Result<Vec<PathBuf>> {

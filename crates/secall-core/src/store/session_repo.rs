@@ -21,16 +21,8 @@ pub struct SessionIndex<'a> {
 }
 
 impl SessionIndex<'_> {
-    /// Only remove the previous rows once the replacement note is staged.
-    pub fn finish<T>(
-        self,
-        session_id: &str,
-        replace: bool,
-        index: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        if replace {
-            self.db.delete_session_rows(session_id)?;
-        }
+    /// Run `index` and commit. Dropping the guard instead rolls back.
+    pub fn finish<T>(self, session_id: &str, index: impl FnOnce() -> Result<T>) -> Result<T> {
         let value = index()?;
         if !self.db.session_exists(session_id)? {
             return Err(SecallError::SessionNotFound(session_id.to_owned()));
@@ -47,10 +39,21 @@ pub trait SessionRepo {
     fn session_exists(&self, session_id: &str) -> Result<bool>;
     fn session_exists_by_prefix(&self, prefix: &str) -> Result<bool>;
     fn get_session_meta(&self, session_id: &str) -> Result<SessionMeta>;
-    /// 세션이 존재하고 end_time이 NULL이면 true (아직 열린 세션)
-    fn is_session_open(&self, session_id: &str) -> Result<bool>;
     /// 세션과 관련 데이터(turns, vectors) 삭제 — 오픈 세션 재인제스트 전 사용
     fn delete_session(&self, session_id: &str) -> Result<()>;
+}
+
+/// `sessions.tools_used`: each tool name once, in order of first use.
+pub(super) fn tools_used_json(session: &Session) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for action in session.turns.iter().flat_map(|t| &t.actions) {
+        if let crate::ingest::Action::ToolUse { name, .. } = action {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+    }
+    serde_json::to_string(&names).ok()
 }
 
 // SessionRepo impl for Database — session/turn CRUD
@@ -58,21 +61,6 @@ impl SessionRepo for Database {
     fn insert_session(&self, session: &Session) -> crate::error::Result<()> {
         use crate::ingest::markdown::extract_summary;
         use chrono::Utc;
-        let tools_used: Vec<String> = session
-            .turns
-            .iter()
-            .flat_map(|t| &t.actions)
-            .filter_map(|a| {
-                if let crate::ingest::Action::ToolUse { name, .. } = a {
-                    Some(name.clone())
-                } else {
-                    None
-                }
-            })
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-
         let summary = extract_summary(session);
 
         self.conn().execute(
@@ -91,7 +79,7 @@ impl SessionRepo for Database {
                 session.turns.len() as i64,
                 session.total_tokens.input as i64,
                 session.total_tokens.output as i64,
-                serde_json::to_string(&tools_used).ok(),
+                tools_used_json(session),
                 serde_json::to_string(&Vec::<String>::new()).ok(),
                 summary,
                 Utc::now().to_rfc3339(),
@@ -132,10 +120,11 @@ impl SessionRepo for Database {
             .collect();
 
         let has_tool = !tool_names.is_empty();
+        let digest = crate::ingest::growth::TurnDigest::of(turn);
 
         self.conn().execute(
-            "INSERT OR IGNORE INTO turns(session_id, turn_index, role, timestamp, content, has_tool, tool_names, thinking, tokens_in, tokens_out)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT OR IGNORE INTO turns(session_id, turn_index, role, timestamp, content, has_tool, tool_names, thinking, tokens_in, tokens_out, digest, output_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             rusqlite::params![
                 session_id,
                 turn.index as i64,
@@ -147,6 +136,8 @@ impl SessionRepo for Database {
                 turn.thinking,
                 turn.tokens.as_ref().map(|t| t.input as i64).unwrap_or(0),
                 turn.tokens.as_ref().map(|t| t.output as i64).unwrap_or(0),
+                digest.stable,
+                digest.output,
             ],
         )?;
         Ok(self.conn().last_insert_rowid())
@@ -166,15 +157,6 @@ impl SessionRepo for Database {
         let count: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM sessions WHERE id LIKE ?1",
             [pattern],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
-    }
-
-    fn is_session_open(&self, session_id: &str) -> crate::error::Result<bool> {
-        let count: i64 = self.conn().query_row(
-            "SELECT COUNT(*) FROM sessions WHERE id = ?1 AND end_time IS NULL",
-            [session_id],
             |row| row.get(0),
         )?;
         Ok(count > 0)
@@ -1652,7 +1634,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_prefix_owner_survives_delete_and_failed_replacement_in_both_orders() {
+    fn claude_prefix_owner_survives_delete_and_failed_update_in_both_orders() {
         use crate::store::SessionRepo;
         for (owner, dependent) in [("parent", "child"), ("child", "parent")] {
             let db = Database::open_memory().unwrap();
@@ -1672,8 +1654,8 @@ mod tests {
             assert!(db.delete_session_full(owner).is_err());
             assert!(db.delete_session(owner).is_err());
             let failed: crate::error::Result<()> =
-                db.begin_session_index().unwrap().finish(owner, true, || {
-                    assert!(!db.session_exists(owner)?);
+                db.begin_session_index().unwrap().finish(owner, || {
+                    assert!(db.clear_session_fts(owner)? > 0);
                     Err(anyhow::anyhow!("injected index failure").into())
                 });
             assert!(failed.is_err());

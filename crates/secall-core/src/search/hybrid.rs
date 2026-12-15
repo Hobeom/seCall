@@ -265,6 +265,17 @@ impl SearchEngine {
         self.bm25.index_session(db, session)
     }
 
+    /// Apply the changes of a grown session inside the caller's transaction.
+    pub fn update_session_bm25(
+        &self,
+        db: &Database,
+        session: &Session,
+        delta: &crate::ingest::growth::SessionDelta,
+        rebuild: bool,
+    ) -> anyhow::Result<IndexStats> {
+        self.bm25.update_session(db, session, delta, rebuild)
+    }
+
     /// 벡터 인덱싱만 수행 (비동기, 트랜잭션 밖에서 호출)
     pub async fn index_session_vectors(
         &self,

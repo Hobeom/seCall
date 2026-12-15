@@ -198,6 +198,7 @@ fn heal_session(
 
         // vault_path 를 실제 파일 경로로 정정 (legacy 백슬래시/무점 경로 교체).
         db.update_session_vault_path(session_id, vault_rel_path)?;
+        db.mark_rebuilt_from_vault(session_id)?;
 
         Ok(())
     })?;
