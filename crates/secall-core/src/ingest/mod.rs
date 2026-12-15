@@ -5,6 +5,7 @@ pub mod claude;
 pub mod claude_ai;
 pub mod codex;
 pub mod detect;
+pub mod duplicates;
 pub mod gemini;
 pub mod gemini_web;
 pub mod lint;
