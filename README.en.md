@@ -709,7 +709,7 @@ secall serve --port 8080 --allow-config-edit
 | `embedding.cloud_host`                   | Ollama Cloud API host                                                                            | `https://ollama.com`                   |
 | `embedding.cloud_model`                  | Ollama Cloud embedding model name                                                                | `null`                                 |
 | `output.timezone`                        | Timezone (IANA)                                                                                  | `UTC`                                  |
-| `ingest.host`                            | Host name stamped on ingested sessions (keeps a renamed computer on one host)                    | OS hostname                            |
+| `ingest.host`                            | Host name stamped on a session when first ingested (keeps a renamed computer on one host)        | OS hostname                            |
 | `ingest.classification.default`          | Default session_type when no rule matches                                                        | `interactive`                          |
 | `ingest.classification.skip_embed_types` | Session types to skip vector embedding                                                           | `[]`                                   |
 | `ingest.claude_subagents`                | Discover Claude Code subagent and workflow-agent transcripts (`--auto`, `sync`, directories)     | `false`                                |

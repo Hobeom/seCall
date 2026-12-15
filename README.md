@@ -588,7 +588,7 @@ secall serve --port 8080 --allow-config-edit
 | `embedding.cloud_host`   | Ollama Cloud API 호스트 | `https://ollama.com`      |
 | `output.timezone`        | IANA 타임존             | `UTC`                     |
 | `ingest.claude_subagents` | Claude Code 하위·워크플로 에이전트 대화도 수집 (`--auto`, `sync`, 폴더) | `false`                   |
-| `ingest.host`            | 세션에 기록할 호스트 이름 (PC 이름이 바뀌어도 유지) | OS 호스트명                 |
+| `ingest.host`            | 세션을 처음 수집할 때 기록할 호스트 이름 (PC 이름이 바뀌어도 유지) | OS 호스트명                 |
 | `graph.semantic_backend` | 그래프 시맨틱 추출 백엔드       | `none`                    |
 | `wiki.default_backend`   | 위키 생성 백엔드            | `codex`                   |
 | `wiki.review_backend`    | 위키 리뷰 백엔드            | `wiki.default_backend`    |

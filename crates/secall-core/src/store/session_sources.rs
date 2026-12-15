@@ -18,6 +18,7 @@ const REBUILT_STATUS: &str = "reindexed";
 #[derive(Debug, Clone)]
 pub struct StoredSession {
     pub session_type: Option<String>,
+    pub host: Option<String>,
     pub archived: bool,
     pub archived_at: Option<DateTime<Utc>>,
     pub vault_path: Option<String>,
@@ -150,7 +151,7 @@ impl Database {
         let row = self
             .conn()
             .query_row(
-                "SELECT session_type, is_archived, archived_at, vault_path, status
+                "SELECT session_type, is_archived, archived_at, vault_path, status, host
                  FROM sessions WHERE id = ?1",
                 [session_id],
                 |r| {
@@ -160,11 +161,12 @@ impl Database {
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((session_type, archived, archived_at, vault_path, status)) = row else {
+        let Some((session_type, archived, archived_at, vault_path, status, host)) = row else {
             return Ok(None);
         };
         let source = self
@@ -212,6 +214,7 @@ impl Database {
 
         Ok(Some(StoredSession {
             session_type,
+            host,
             archived: archived.unwrap_or(false),
             archived_at: archived_at
                 .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())

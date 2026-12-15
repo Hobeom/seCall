@@ -1265,6 +1265,11 @@ fn ingest_single_session(
         if let Some(session_type) = stored.session_type {
             session.session_type = session_type;
         }
+        // An update keeps the sessions row's host, so `ingest.host` set later
+        // must not reach the note alone.
+        if let Some(host) = stored.host {
+            session.host = Some(host);
+        }
         session.archived = stored.archived;
         session.archived_at = stored.archived_at;
         note = stored

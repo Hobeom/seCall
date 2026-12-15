@@ -106,6 +106,46 @@ fn unset_host_keeps_the_os_hostname() {
 }
 
 #[test]
+fn grown_session_keeps_the_host_it_was_indexed_with() {
+    let sandbox = Sandbox::new("");
+    let session = sandbox.write_session();
+    let out = sandbox.ingest(&session);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let os_host = gethostname::gethostname().to_string_lossy().to_string();
+    assert_ne!(os_host, "renamed-pc");
+
+    std::fs::write(
+        sandbox.root.path().join("config.toml"),
+        "[ingest]\nhost = \"renamed-pc\"\n",
+    )
+    .unwrap();
+    let grown = [
+        r#"{"type":"user","message":{"role":"user","content":"And then?"},"timestamp":"2026-04-05T10:00:02Z","sessionId":"host-override-1"}"#,
+        r#"{"type":"assistant","message":{"role":"assistant","id":"msg_2","model":"claude-opus-4-6","content":[{"type":"text","text":"Then we ship."}],"usage":{"input_tokens":5,"output_tokens":10}},"timestamp":"2026-04-05T10:00:03Z"}"#,
+    ];
+    std::fs::write(&session, [SESSION, &grown].concat().join("\n")).unwrap();
+    let out = sandbox.ingest(&session);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let db = Database::open(&sandbox.db_path()).unwrap();
+    let turns: i64 = db
+        .conn()
+        .query_row("SELECT turn_count FROM sessions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(turns, 4);
+    assert_eq!(sandbox.db_host(), Some(os_host.clone()));
+    assert_eq!(sandbox.frontmatter_host(), os_host);
+}
+
+#[test]
 fn invalid_host_fails_ingest_with_a_clear_error() {
     let sandbox = Sandbox::new("[ingest]\nhost = \"a/b\"\n");
     let session = sandbox.write_session();
