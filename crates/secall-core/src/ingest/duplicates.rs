@@ -156,7 +156,7 @@ mod tests {
         // Equal copies: the path order decides, not the walk order.
         for paths in [[new.clone(), same.clone()], [same.clone(), new.clone()]] {
             let (kept, _) = resolve_duplicates(paths.to_vec(), stem, |_| true);
-            assert_eq!(kept, [same.clone()]);
+            assert_eq!(kept, std::slice::from_ref(&same));
         }
 
         let (kept, dropped) = resolve_duplicates(vec![old.clone(), new.clone()], stem, |_| false);
