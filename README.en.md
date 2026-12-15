@@ -302,6 +302,8 @@ secall ingest ~/Downloads/data-export.zip
 secall sync
 ```
 
+Running ingest again is safe. A file whose size and modification time did not change is skipped without being read. A session that grew is updated in place: new turns are appended, and its notes, tags, favorite flag, archive state and turn IDs stay. When a source no longer extends the indexed session (the file shrank, or an earlier turn differs), ingest keeps the indexed session and reports the file as `held`. `--force` rewrites the session from the source and still keeps its notes, tags and turn IDs.
+
 ### Step 4. Search
 
 ```bash
