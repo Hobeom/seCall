@@ -583,6 +583,7 @@ secall serve --port 8080 --allow-config-edit
 | `embedding.ollama_model` | Ollama 임베딩 모델        | `qwen3-embedding:0.6b`                  |
 | `embedding.cloud_host`   | Ollama Cloud API 호스트 | `https://ollama.com`      |
 | `output.timezone`        | IANA 타임존             | `UTC`                     |
+| `ingest.host`            | 세션에 기록할 호스트 이름 (PC 이름이 바뀌어도 유지) | OS 호스트명                 |
 | `graph.semantic_backend` | 그래프 시맨틱 추출 백엔드       | `none`                    |
 | `wiki.default_backend`   | 위키 생성 백엔드            | `codex`                   |
 | `wiki.review_backend`    | 위키 리뷰 백엔드            | `wiki.default_backend`    |
