@@ -55,6 +55,8 @@ pub struct IngestConfig {
     pub tool_output_max_chars: usize,
     pub thinking_included: bool,
     pub classification: ClassificationConfig,
+    /// Host name stamped on every ingested session. None = the OS hostname.
+    pub host: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -334,7 +336,35 @@ impl Default for IngestConfig {
             tool_output_max_chars: 500,
             thinking_included: true,
             classification: ClassificationConfig::default(),
+            host: None,
         }
+    }
+}
+
+impl IngestConfig {
+    /// The configured host name, trimmed. Call `validate` first.
+    pub fn host_override(&self) -> Option<&str> {
+        self.host.as_deref().map(str::trim)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let Some(host) = &self.host else {
+            return Ok(());
+        };
+        let trimmed = host.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("ingest.host must not be empty");
+        }
+        if trimmed.contains(['/', '\\']) {
+            anyhow::bail!("ingest.host {host:?} must not contain a path separator");
+        }
+        if trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            anyhow::bail!("ingest.host {host:?} must not contain control characters or newlines");
+        }
+        Ok(())
     }
 }
 
@@ -454,13 +484,19 @@ impl Config {
         let path = Self::config_path();
         let content = std::fs::read_to_string(&path)?;
         let config: Config = toml::from_str(&content)?;
+        config.ingest.validate()?;
         // Apply env override
         let config = config.apply_env_overrides();
         Ok(config)
     }
 
+    /// Unlike `load`, a bad `ingest.host` does not discard the whole file;
+    /// the ingest path rejects it through `IngestConfig::validate`.
     pub fn load_or_default() -> Self {
-        Self::load().unwrap_or_default().apply_env_overrides()
+        let loaded: Option<Config> = std::fs::read_to_string(Self::config_path())
+            .ok()
+            .and_then(|content| toml::from_str(&content).ok());
+        loaded.unwrap_or_default().apply_env_overrides()
     }
 
     fn apply_env_overrides(mut self) -> Self {
@@ -988,5 +1024,79 @@ path = "/tmp/test"
             msg.contains("SECALL_CONFIG_PATH"),
             "error must mention SECALL_CONFIG_PATH, got: {msg}"
         );
+    }
+}
+
+#[cfg(test)]
+mod ingest_host_tests {
+    use super::*;
+
+    fn host_config(host: &str) -> IngestConfig {
+        IngestConfig {
+            host: Some(host.to_string()),
+            ..IngestConfig::default()
+        }
+    }
+
+    #[test]
+    fn host_defaults_to_none() {
+        let config = Config::default();
+        assert_eq!(config.ingest.host, None);
+        assert_eq!(config.ingest.host_override(), None);
+        assert!(config.ingest.validate().is_ok());
+    }
+
+    #[test]
+    fn host_parses_from_toml() {
+        let config: Config =
+            toml::from_str("[vault]\npath = \"/tmp/v\"\n[ingest]\nhost = \"work-laptop\"\n")
+                .unwrap();
+        assert_eq!(config.ingest.host_override(), Some("work-laptop"));
+    }
+
+    #[test]
+    fn host_is_trimmed() {
+        assert_eq!(host_config("  laptop \t").host_override(), Some("laptop"));
+        assert!(host_config("  laptop ").validate().is_ok());
+    }
+
+    #[test]
+    fn host_round_trips_and_unset_is_not_serialized() {
+        let set = toml::to_string(&host_config("laptop")).unwrap();
+        assert!(set.contains("host = \"laptop\""));
+        let unset = toml::to_string(&IngestConfig::default()).unwrap();
+        assert!(!unset.contains("host"));
+    }
+
+    #[test]
+    fn invalid_hosts_are_rejected() {
+        for bad in [
+            "",
+            "   ",
+            "a/b",
+            "a\\b",
+            "a\nb",
+            "a\u{0}b",
+            "tab\there",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            let err = host_config(bad).validate().unwrap_err().to_string();
+            assert!(err.contains("ingest.host"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn load_rejects_invalid_host() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[ingest]\nhost = \"a/b\"\n").unwrap();
+        std::env::set_var("SECALL_CONFIG_PATH", &path);
+        let loaded = Config::load();
+        let lenient = Config::load_or_default();
+        std::env::remove_var("SECALL_CONFIG_PATH");
+        assert!(loaded.is_err());
+        assert_eq!(lenient.ingest.host.as_deref(), Some("a/b"));
     }
 }
