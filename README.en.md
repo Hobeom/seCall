@@ -302,7 +302,9 @@ secall ingest ~/Downloads/data-export.zip
 secall sync
 ```
 
-Running ingest again is safe. A file whose size and modification time did not change is skipped without being read. A session that grew is updated in place: new turns are appended, and its notes, tags, favorite flag, archive state and turn IDs stay. When a source no longer extends the indexed session (the file shrank, or an earlier turn differs), ingest keeps the indexed session and reports the file as `held`. `--force` rewrites the session from the source and still keeps its notes, tags and turn IDs.
+Running ingest again is safe. A transcript under `~/.claude/projects`, `~/.codex/sessions` or `~/.gemini` whose size and modification time did not change is skipped without being read. A session that grew is updated in place: new turns are appended, and its notes, tags, favorite flag, archive state and turn IDs stay. When a file no longer extends the indexed session (it shrank, or an earlier turn differs), ingest keeps the indexed session and reports the file as `held`. Later runs report an unchanged held file again without parsing it.
+
+`--force` rewrites the session that the file parses as, from that file. Notes, tags and turn IDs stay, and turns the file no longer has are removed. A file that is named for another session ID, or that is shorter than the file the session was indexed from, stays `held` even with `--force`.
 
 ### Step 4. Search
 
