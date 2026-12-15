@@ -31,6 +31,39 @@ pub(crate) fn insert_into_content(content: &mut String, entry: &str) {
     }
 }
 
+/// List a session once. A re-ingest replaces the line it wrote before.
+pub(crate) fn upsert_entry(
+    content: &mut String,
+    link_path: &str,
+    title: &str,
+    turns: usize,
+    agent: &str,
+    time_str: &str,
+) {
+    let entry = build_entry_line(link_path, title, turns, agent, time_str);
+    let marker = format!("- [[{link_path}|");
+    let existing = content
+        .match_indices(&marker)
+        .map(|(i, _)| i)
+        .find(|&i| i == 0 || content[..i].ends_with('\n'));
+    let Some(start) = existing else {
+        insert_into_content(content, &entry);
+        return;
+    };
+    // The earlier line differs only in its turn count. Leave a line of any
+    // other shape alone: a title can span lines, so its end is unknown.
+    let head = format!("{marker}{title}]] — ");
+    let tail = format!("턴, {agent}, {time_str}\n");
+    let Some(rest) = content[start..].strip_prefix(head.as_str()) else {
+        return;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && rest[digits..].starts_with(&tail) {
+        let end = start + head.len() + digits + tail.len();
+        content.replace_range(start..end, &entry);
+    }
+}
+
 pub fn update_index(
     vault_path: &Path,
     session: &Session,
@@ -74,8 +107,7 @@ pub fn update_index(
         .to_string();
     let turns = session.turns.len();
 
-    let new_entry = build_entry_line(&link_path, &title, turns, agent, &time_str);
-    insert_into_content(&mut content, &new_entry);
+    upsert_entry(&mut content, &link_path, &title, turns, agent, &time_str);
 
     std::fs::write(&index_path, content)?;
     Ok(())
@@ -129,6 +161,23 @@ mod tests {
         let mut content = String::new();
         insert_into_content(&mut content, "- [[x|x]] — 1턴, a, 00:00\n");
         assert!(content.contains("## Sessions\n\n- [[x|x]]"));
+    }
+
+    #[test]
+    fn test_upsert_replaces_the_line_of_the_same_session() {
+        let mut content =
+            "## Sessions\n\n- [[b|b]] — 2턴, y, 01:00\n- [[a|first\nline]] — 4턴, x, 00:00\n"
+                .to_string();
+        upsert_entry(&mut content, "a", "first\nline", 8, "x", "00:00");
+        assert_eq!(
+            content,
+            "## Sessions\n\n- [[b|b]] — 2턴, y, 01:00\n- [[a|first\nline]] — 8턴, x, 00:00\n"
+        );
+        let before = content.clone();
+        upsert_entry(&mut content, "a", "another title", 9, "x", "00:00");
+        assert_eq!(content, before);
+        upsert_entry(&mut content, "c", "c", 1, "z", "02:00");
+        assert!(content.starts_with("## Sessions\n\n- [[c|c]] — 1턴, z, 02:00\n- [[b|b]]"));
     }
 
     #[test]
