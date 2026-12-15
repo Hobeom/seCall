@@ -162,6 +162,17 @@ impl Database {
             self.conn
                 .execute_batch(super::schema::CREATE_CLAUDE_FORKS)?;
         }
+        // v13. Another build may have used this version number for a different
+        // step, so check the objects instead of trusting the number.
+        self.conn
+            .execute_batch(super::schema::CREATE_SESSION_SOURCES)?;
+        let has_turns = self.column_exists("turns", "id")?;
+        for column in ["digest", "output_digest"] {
+            if has_turns && !self.column_exists("turns", column)? {
+                self.conn
+                    .execute(&format!("ALTER TABLE turns ADD COLUMN {column} TEXT"), [])?;
+            }
+        }
         if current < CURRENT_SCHEMA_VERSION {
             self.conn.execute(
                 "INSERT OR REPLACE INTO config(key, value) VALUES ('schema_version', ?1)",

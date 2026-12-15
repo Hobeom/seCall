@@ -53,26 +53,24 @@ pub trait SessionRepo {
     fn delete_session(&self, session_id: &str) -> Result<()>;
 }
 
+/// `sessions.tools_used`: each tool name once, in order of first use.
+pub(super) fn tools_used_json(session: &Session) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for action in session.turns.iter().flat_map(|t| &t.actions) {
+        if let crate::ingest::Action::ToolUse { name, .. } = action {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+    }
+    serde_json::to_string(&names).ok()
+}
+
 // SessionRepo impl for Database — session/turn CRUD
 impl SessionRepo for Database {
     fn insert_session(&self, session: &Session) -> crate::error::Result<()> {
         use crate::ingest::markdown::extract_summary;
         use chrono::Utc;
-        let tools_used: Vec<String> = session
-            .turns
-            .iter()
-            .flat_map(|t| &t.actions)
-            .filter_map(|a| {
-                if let crate::ingest::Action::ToolUse { name, .. } = a {
-                    Some(name.clone())
-                } else {
-                    None
-                }
-            })
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect();
-
         let summary = extract_summary(session);
 
         self.conn().execute(
@@ -91,7 +89,7 @@ impl SessionRepo for Database {
                 session.turns.len() as i64,
                 session.total_tokens.input as i64,
                 session.total_tokens.output as i64,
-                serde_json::to_string(&tools_used).ok(),
+                tools_used_json(session),
                 serde_json::to_string(&Vec::<String>::new()).ok(),
                 summary,
                 Utc::now().to_rfc3339(),
@@ -132,10 +130,11 @@ impl SessionRepo for Database {
             .collect();
 
         let has_tool = !tool_names.is_empty();
+        let digest = crate::ingest::growth::TurnDigest::of(turn);
 
         self.conn().execute(
-            "INSERT OR IGNORE INTO turns(session_id, turn_index, role, timestamp, content, has_tool, tool_names, thinking, tokens_in, tokens_out)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT OR IGNORE INTO turns(session_id, turn_index, role, timestamp, content, has_tool, tool_names, thinking, tokens_in, tokens_out, digest, output_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             rusqlite::params![
                 session_id,
                 turn.index as i64,
@@ -147,6 +146,8 @@ impl SessionRepo for Database {
                 turn.thinking,
                 turn.tokens.as_ref().map(|t| t.input as i64).unwrap_or(0),
                 turn.tokens.as_ref().map(|t| t.output as i64).unwrap_or(0),
+                digest.stable,
+                digest.output,
             ],
         )?;
         Ok(self.conn().last_insert_rowid())

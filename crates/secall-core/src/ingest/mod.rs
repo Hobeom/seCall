@@ -8,6 +8,7 @@ pub mod detect;
 pub mod duplicates;
 pub mod gemini;
 pub mod gemini_web;
+pub mod growth;
 pub mod lint;
 pub mod markdown;
 pub mod opencode;
