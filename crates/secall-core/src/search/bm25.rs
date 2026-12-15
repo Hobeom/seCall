@@ -1,11 +1,14 @@
 // Placeholder — will be fully defined after tokenizer builds
 // to avoid circular compilation issues
+use std::collections::BTreeSet;
+
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::tokenizer::Tokenizer;
-use crate::ingest::Session;
+use crate::ingest::growth::SessionDelta;
+use crate::ingest::{Session, Turn};
 use crate::store::db::Database;
 use crate::store::{SearchRepo, SessionRepo};
 
@@ -96,26 +99,90 @@ impl Bm25Indexer {
         db.insert_session(session)?;
 
         for turn in &session.turns {
-            // Tokenize turn content
-            let tokenized = self.tokenizer.tokenize_for_fts(&turn.content);
-
-            // Also tokenize thinking if present
-            let full_text = if let Some(thinking) = &turn.thinking {
-                format!(
-                    "{} {}",
-                    tokenized,
-                    self.tokenizer.tokenize_for_fts(thinking)
-                )
-            } else {
-                tokenized
-            };
-
             db.insert_turn(&session.id, turn)?;
-            db.insert_fts(&full_text, &session.id, turn.index)?;
+            db.insert_fts(&self.fts_text(turn), &session.id, turn.index)?;
             stats.turns_indexed += 1;
         }
 
         Ok(stats)
+    }
+
+    /// Bring an indexed session up to date with a new parse of its source.
+    /// A turn that is not in `delta` keeps its row, FTS entry and vectors.
+    /// `rebuild` also writes every kept row and FTS entry again, so that a
+    /// forced ingest picks up a changed tokenizer. Vectors still follow `delta`.
+    pub fn update_session(
+        &self,
+        db: &Database,
+        session: &Session,
+        delta: &SessionDelta,
+        rebuild: bool,
+    ) -> Result<IndexStats> {
+        let mut stats = IndexStats::default();
+        let id = &session.id;
+        db.update_session_totals(session)?;
+
+        // Inserted turns are included: a session restored from its vault note
+        // has one FTS row under turn 0 that covers the whole body.
+        let reindexed: BTreeSet<u32> = if rebuild {
+            session.turns.iter().map(|t| t.index).collect()
+        } else {
+            delta
+                .rewritten
+                .iter()
+                .chain(&delta.inserted)
+                .copied()
+                .collect()
+        };
+        if rebuild {
+            db.clear_session_fts(id)?;
+        } else {
+            db.delete_turns_fts(id, &reindexed, delta.removed_from)?;
+        }
+        if let Some(first) = delta.removed_from {
+            db.delete_turns_from(id, first)?;
+        }
+
+        let inserted: BTreeSet<u32> = delta.inserted.iter().copied().collect();
+        let updated: BTreeSet<u32> = delta
+            .rewritten
+            .iter()
+            .chain(&delta.output_only)
+            .chain(&delta.adopted)
+            .copied()
+            .collect();
+        for turn in &session.turns {
+            if inserted.contains(&turn.index) {
+                db.insert_turn(id, turn)?;
+            } else if rebuild || updated.contains(&turn.index) {
+                db.update_turn(id, turn)?;
+            }
+            if reindexed.contains(&turn.index) {
+                db.insert_fts(&self.fts_text(turn), id, turn.index)?;
+                stats.turns_indexed += 1;
+            }
+        }
+
+        let stale: BTreeSet<u32> = delta
+            .rewritten
+            .iter()
+            .chain(&delta.output_only)
+            .copied()
+            .collect();
+        db.delete_turn_vectors(id, &stale, delta.removed_from)?;
+        Ok(stats)
+    }
+
+    fn fts_text(&self, turn: &Turn) -> String {
+        let tokenized = self.tokenizer.tokenize_for_fts(&turn.content);
+        match &turn.thinking {
+            Some(thinking) => format!(
+                "{} {}",
+                tokenized,
+                self.tokenizer.tokenize_for_fts(thinking)
+            ),
+            None => tokenized,
+        }
     }
 
     /// BM25 search via FTS5
