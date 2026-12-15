@@ -109,7 +109,37 @@ fn first_user_session_id(path: &Path) -> Option<String> {
         })
 }
 
-pub struct ClaudeCodeParser;
+/// How a forked Claude Code transcript is stored. Config key `ingest.claude_fork_history`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClaudeForkHistory {
+    /// The turns a fork shares with its parent are stored once, by one owner.
+    #[default]
+    Shared,
+    /// A main transcript is the session named by its file, with every turn the file
+    /// holds. A fork stores its inherited history again.
+    Full,
+}
+
+impl ClaudeForkHistory {
+    pub fn is_shared(&self) -> bool {
+        *self == Self::Shared
+    }
+}
+
+impl std::str::FromStr for ClaudeForkHistory {
+    type Err = serde::de::value::Error;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        use serde::{de::IntoDeserializer, Deserialize};
+        Self::deserialize(s.into_deserializer())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClaudeCodeParser {
+    pub fork_history: ClaudeForkHistory,
+}
 
 impl SessionParser for ClaudeCodeParser {
     fn can_parse(&self, path: &Path) -> bool {
@@ -127,7 +157,7 @@ impl SessionParser for ClaudeCodeParser {
         &self,
         path: &Path,
     ) -> crate::error::Result<(Session, Option<super::SessionFork>)> {
-        parse_with_fork(path)
+        parse_with_fork_history(path, self.fork_history)
             .map(|(s, f)| (s, Some(super::SessionFork::Claude(f))))
             .map_err(|e| crate::error::SecallError::Parse {
                 path: path.to_string_lossy().into_owned(),
@@ -162,6 +192,7 @@ pub struct ClaudeFork {
 pub struct ClaudeSource {
     pub fork: Option<ClaudeFork>,
     pub(crate) prefixes: Vec<(usize, String, [u8; 32])>,
+    pub history: ClaudeForkHistory,
 }
 
 impl ClaudeSource {
@@ -178,6 +209,13 @@ impl ClaudeSource {
 /// A renamed transcript is not a fork. Require a transition to the file UUID,
 /// linked to an event already seen in the inherited part of this same file.
 pub fn parse_with_fork(path: &Path) -> Result<(Session, ClaudeSource)> {
+    parse_with_fork_history(path, ClaudeForkHistory::Shared)
+}
+
+pub fn parse_with_fork_history(
+    path: &Path,
+    history: ClaudeForkHistory,
+) -> Result<(Session, ClaudeSource)> {
     let file = std::fs::File::open(path)?;
     let reader = BufReader::new(file);
 
@@ -201,6 +239,13 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, ClaudeSource)> {
     let mut seen_message_ids: HashSet<String> = HashSet::new();
 
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let kind = classify_on_disk(path);
+    // Records keep the sessionId they were written under: a fork's inherited
+    // records name its ancestors, and a fork may have no record of its own.
+    let own_id = (history == ClaudeForkHistory::Full
+        && kind == ClaudeSessionFile::Main
+        && uuid::Uuid::try_parse(stem).is_ok())
+    .then_some(stem);
     let mut fork: Option<ClaudeFork> = None;
     // Hash full tool blocks before input summarization or output truncation.
     // Results may arrive out of order, so bind them to the owning turn.
@@ -235,9 +280,23 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, ClaudeSource)> {
             None => continue,
         };
 
+        if let (Some(own), Some(id)) = (own_id, value["sessionId"].as_str()) {
+            // A full fork has its ancestors' date and project, and the vault
+            // path uses the first eight characters of each session ID.
+            anyhow::ensure!(
+                id == own
+                    || !id
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&own[..8])),
+                "Claude fork and an ancestor share the same vault ID prefix"
+            );
+        }
         // Non-turn records (notably system events) can be the branch anchor.
         // Queue and UI metadata in between need not have a UUID at all.
-        if let (Some(parent), Some(id)) = (session_id.as_deref(), value["sessionId"].as_str()) {
+        if let (Some(parent), Some(id)) = (
+            session_id.as_deref().filter(|_| history.is_shared()),
+            value["sessionId"].as_str(),
+        ) {
             let message = matches!(msg_type, "user" | "assistant") && value["isSidechain"] != true;
             if message && id != stem && id != parent {
                 multiple_ancestors = true;
@@ -521,10 +580,13 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, ClaudeSource)> {
         );
         session_id = Some(branch.child_id.clone());
     }
+    if let Some(own) = own_id {
+        session_id = Some(own.to_owned());
+    }
     // Subagent records carry the parent's sessionId; keeping it would merge the
     // transcript into the parent session. A subagent is never a fork: its
     // `agent-` stem is not a session id, so the fork check above cannot match.
-    let id = match classify_on_disk(path) {
+    let id = match kind {
         ClaudeSessionFile::Subagent { parent_dir, agent } => session_id
             .or(parent_dir)
             .map(|parent| subagent_session_id(&parent, &agent)),
@@ -561,6 +623,7 @@ pub fn parse_with_fork(path: &Path) -> Result<(Session, ClaudeSource)> {
     let mut source = ClaudeSource {
         fork: None,
         prefixes,
+        history,
     };
     if let Some(mut branch) = fork {
         branch.shared_sha256 = source.digest_at(branch.shared_turns, &branch.anchor_uuid)?;
@@ -1047,5 +1110,109 @@ mod tests {
             subagent_session_id_from_path(&unlabelled).unwrap(),
             SUBAGENT
         );
+    }
+
+    const FORK: &str = "87654321-2222-4222-8222-222222222222";
+
+    /// `inherited` asks and calls a tool. `own`, if any, returns the result and answers.
+    fn write_fork(path: &Path, inherited: &str, own: Option<&str>) {
+        let mut records = vec![
+            (inherited, 1, "user", serde_json::json!("Which pelican?")),
+            (
+                inherited,
+                2,
+                "assistant",
+                serde_json::json!([{"type": "tool_use", "id": "toolu_1", "name": "Read",
+                    "input": {"file_path": "birds.txt"}}]),
+            ),
+        ];
+        if let Some(own) = own {
+            records.push((
+                own,
+                3,
+                "user",
+                serde_json::json!([{"type": "tool_result", "tool_use_id": "toolu_1",
+                    "content": "brown pelican"}]),
+            ));
+            records.push((
+                own,
+                4,
+                "assistant",
+                serde_json::json!([{"type": "text", "text": "The brown one."}]),
+            ));
+        }
+        let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+        let text: String = records
+            .into_iter()
+            .map(|(sid, n, role, content)| {
+                let record = serde_json::json!({
+                    "type": role, "sessionId": sid, "uuid": id(n),
+                    "parentUuid": (n > 1).then(|| id(n - 1)), "cwd": "/home/example/birds",
+                    "timestamp": format!("2026-04-05T10:00:0{n}Z"),
+                    "message": {"role": role, "content": content, "id": format!("msg_{n}"),
+                        "usage": {"input_tokens": n, "output_tokens": 1}}
+                });
+                format!("{record}\n")
+            })
+            .collect();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn full_history_parses_a_fork_as_if_every_record_named_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = |path: &Path| parse_with_fork_history(path, ClaudeForkHistory::Full);
+        let json = |session: &Session| serde_json::to_value(session).unwrap();
+
+        let fork = dir.path().join(format!("{FORK}.jsonl"));
+        write_fork(&fork, PARENT, Some(FORK));
+        let crossing = parse_with_fork(&fork).unwrap_err();
+        assert!(crossing.to_string().contains("crosses"), "{crossing}");
+        let rewritten = dir.path().join("rewritten").join(format!("{FORK}.jsonl"));
+        write_fork(&rewritten, FORK, Some(FORK));
+        let (expected, expected_source) = parse_with_fork(&rewritten).unwrap();
+
+        let (session, source) = full(&fork).unwrap();
+        assert_eq!(session.id, FORK);
+        assert_eq!(json(&session), json(&expected));
+        assert!(source.fork.is_none());
+        assert_eq!(source.history, ClaudeForkHistory::Full);
+        assert_eq!(source.prefixes, expected_source.prefixes);
+        let Action::ToolUse { output_summary, .. } = &session.turns[1].actions[0] else {
+            panic!("expected tool use action");
+        };
+        assert_eq!(output_summary, "brown pelican");
+
+        // No record carries the file's own ID.
+        write_fork(&fork, PARENT, None);
+        assert_eq!(parse_with_fork(&fork).unwrap().0.id, PARENT);
+        assert_eq!(full(&fork).unwrap().0.id, FORK);
+    }
+
+    #[test]
+    fn full_history_renames_only_main_transcripts_named_by_a_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = |path: &Path| parse_with_fork_history(path, ClaudeForkHistory::Full);
+        let named = dir.path().join("birds.jsonl");
+        write_fork(&named, PARENT, None);
+        assert_eq!(full(&named).unwrap().0.id, PARENT);
+        let subagent = dir
+            .path()
+            .join(FORK)
+            .join("subagents")
+            .join("agent-shared.jsonl");
+        write_transcript(&subagent, Some(PARENT));
+        assert_eq!(full(&subagent).unwrap().0.id, SUBAGENT);
+    }
+
+    #[test]
+    fn full_history_refuses_an_ancestor_with_the_same_vault_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let clash = "12345678-3333-4333-8333-333333333333";
+        let path = dir.path().join(format!("{clash}.jsonl"));
+        write_fork(&path, PARENT, Some(clash));
+        let err = parse_with_fork_history(&path, ClaudeForkHistory::Full).unwrap_err();
+        assert!(err.to_string().contains("vault ID prefix"), "{err}");
     }
 }

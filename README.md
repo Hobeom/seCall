@@ -588,6 +588,7 @@ secall serve --port 8080 --allow-config-edit
 | `embedding.cloud_host`   | Ollama Cloud API 호스트 | `https://ollama.com`      |
 | `output.timezone`        | IANA 타임존             | `UTC`                     |
 | `ingest.claude_subagents` | Claude Code 하위·워크플로 에이전트 대화도 수집 (`--auto`, `sync`, 폴더) | `false`                   |
+| `ingest.claude_fork_history` | Claude Code 포크 저장 방식: `shared`는 공통 턴을 한 세션에만, `full`은 포크마다 파일의 모든 턴 (이미 `shared`로 수집된 포크는 그대로 두고 보고) | `shared`                  |
 | `ingest.host`            | 세션을 처음 수집할 때 기록할 호스트 이름 (PC 이름이 바뀌어도 유지) | OS 호스트명                 |
 | `graph.semantic_backend` | 그래프 시맨틱 추출 백엔드       | `none`                    |
 | `wiki.default_backend`   | 위키 생성 백엔드            | `codex`                   |

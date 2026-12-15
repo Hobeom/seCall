@@ -721,6 +721,11 @@ pub fn run_set(key: &str, value: &str) -> Result<()> {
                 .parse()
                 .context("ingest.claude_subagents must be true or false")?;
         }
+        "ingest.claude_fork_history" => {
+            config.ingest.claude_fork_history = value
+                .parse()
+                .context("ingest.claude_fork_history must be shared or full")?;
+        }
         _ if key.starts_with("wiki.backends.") => {
             set_wiki_backend_key(&mut config, key, value)?;
         }

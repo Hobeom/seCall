@@ -5,7 +5,7 @@ use anyhow::{anyhow, Result};
 
 use super::{
     chatgpt::ChatGptParser,
-    claude::{classify_claude_file, ClaudeCodeParser, ClaudeSessionFile},
+    claude::{classify_claude_file, ClaudeCodeParser, ClaudeForkHistory, ClaudeSessionFile},
     claude_ai::ClaudeAiParser,
     codex::CodexParser,
     gemini::GeminiParser,
@@ -15,12 +15,23 @@ use super::{
 };
 
 pub fn detect_parser(path: &Path) -> Result<Box<dyn SessionParser>> {
+    detect_parser_with(path, ClaudeForkHistory::default())
+}
+
+/// [`detect_parser`], with the Claude Code parser storing forks as `claude_fork_history` says.
+pub fn detect_parser_with(
+    path: &Path,
+    claude_fork_history: ClaudeForkHistory,
+) -> Result<Box<dyn SessionParser>> {
+    let claude = ClaudeCodeParser {
+        fork_history: claude_fork_history,
+    };
     let path_str = path.to_string_lossy();
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
 
     // Path-based detection (fastest — check before content sniffing)
     if path_str.contains("/.claude/projects/") || path_str.contains("\\.claude\\projects\\") {
-        return Ok(Box::new(ClaudeCodeParser));
+        return Ok(Box::new(claude));
     }
     if path_str.contains("/.codex/sessions/") || path_str.contains("\\.codex\\sessions\\") {
         return Ok(Box::new(CodexParser));
@@ -85,7 +96,7 @@ pub fn detect_parser(path: &Path) -> Result<Box<dyn SessionParser>> {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&first_line) {
                 // Claude Code: has "sessionId" + "type": "user"
                 if v["sessionId"].is_string() && v["type"].as_str() == Some("user") {
-                    return Ok(Box::new(ClaudeCodeParser));
+                    return Ok(Box::new(claude));
                 }
                 // Codex: has "type" string + "message" object (adjacently tagged)
                 if v["type"].is_string() && v["message"].is_object() {

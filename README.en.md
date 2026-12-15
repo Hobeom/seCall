@@ -713,6 +713,7 @@ secall serve --port 8080 --allow-config-edit
 | `ingest.classification.default`          | Default session_type when no rule matches                                                        | `interactive`                          |
 | `ingest.classification.skip_embed_types` | Session types to skip vector embedding                                                           | `[]`                                   |
 | `ingest.claude_subagents`                | Discover Claude Code subagent and workflow-agent transcripts (`--auto`, `sync`, directories)     | `false`                                |
+| `ingest.claude_fork_history`             | Claude Code forks: `shared` stores common turns in one session, `full` gives each fork every turn of its file (forks already indexed as `shared` are left as they are and reported) | `shared`                               |
 | `graph.semantic_backend`                 | Semantic edge extraction backend (`ollama_cloud` / `ollama` / `lmstudio` / `anthropic` / `none`) | `none`                                 |
 | `graph.cloud_model`                      | Ollama Cloud semantic model                                                                      | `gemma4:31b-cloud`                     |
 | `graph.cloud_host`                       | Ollama Cloud API host                                                                            | `https://ollama.com`                   |

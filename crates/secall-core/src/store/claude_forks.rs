@@ -5,7 +5,7 @@ use rusqlite::{params, OptionalExtension};
 
 use super::{Database, SessionRepo};
 use crate::ingest::{
-    claude::{ClaudeFork, ClaudeSource},
+    claude::{ClaudeFork, ClaudeForkHistory, ClaudeSource},
     AgentKind, Session, TokenUsage,
 };
 
@@ -82,6 +82,22 @@ impl Database {
         session: &mut Session,
         source: &mut ClaudeSource,
     ) -> Result<()> {
+        if source.history == ClaudeForkHistory::Full {
+            // A fork indexed with shared history keeps its common turns in one
+            // session, and the steps below would trim a full parse to match.
+            let lineage: bool = self.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM claude_forks
+                 WHERE ?1 IN (child_id, parent_id, prefix_owner))",
+                [&session.id],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                !lineage,
+                "session belongs to a Claude fork indexed with shared history; \
+                 ingest.claude_fork_history = \"full\" leaves it as it is"
+            );
+            return Ok(());
+        }
         let incoming = source.fork.clone();
         // Replacing a closed owner (--force) must not silently invalidate
         // references held by already indexed continuations.

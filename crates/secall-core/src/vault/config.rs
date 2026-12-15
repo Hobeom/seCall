@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::ingest::claude::ClaudeForkHistory;
 use crate::llm::defaults::{GRAPH_ANTHROPIC_DEFAULT, GRAPH_OLLAMA_DEFAULT};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -58,6 +59,9 @@ pub struct IngestConfig {
     /// Also discover Claude Code subagent and workflow-agent transcripts under
     /// `subagents/`. Off by default because they can far outnumber main sessions.
     pub claude_subagents: bool,
+    /// How a forked Claude Code transcript is stored: `shared` or `full`.
+    #[serde(skip_serializing_if = "ClaudeForkHistory::is_shared")]
+    pub claude_fork_history: ClaudeForkHistory,
     /// Host name stamped on every ingested session. None = the OS hostname.
     pub host: Option<String>,
 }
@@ -340,6 +344,7 @@ impl Default for IngestConfig {
             thinking_included: true,
             classification: ClassificationConfig::default(),
             claude_subagents: false,
+            claude_fork_history: ClaudeForkHistory::Shared,
             host: None,
         }
     }
@@ -1102,5 +1107,68 @@ mod ingest_host_tests {
         std::env::remove_var("SECALL_CONFIG_PATH");
         assert!(loaded.is_err());
         assert_eq!(lenient.ingest.host.as_deref(), Some("a/b"));
+    }
+}
+
+#[cfg(test)]
+mod claude_fork_history_tests {
+    use super::*;
+
+    fn parse(ingest: &str) -> std::result::Result<Config, toml::de::Error> {
+        toml::from_str(&format!("[vault]\npath = \"/tmp/v\"\n[ingest]\n{ingest}\n"))
+    }
+
+    #[test]
+    fn defaults_to_shared_and_is_not_written_until_changed() {
+        assert_eq!(
+            Config::default().ingest.claude_fork_history,
+            ClaudeForkHistory::Shared
+        );
+        assert_eq!(
+            parse("").unwrap().ingest.claude_fork_history,
+            ClaudeForkHistory::Shared
+        );
+        let shared = toml::to_string(&IngestConfig::default()).unwrap();
+        assert!(!shared.contains("claude_fork_history"), "{shared}");
+        let full = IngestConfig {
+            claude_fork_history: ClaudeForkHistory::Full,
+            ..IngestConfig::default()
+        };
+        let text = toml::to_string(&full).unwrap();
+        assert!(text.contains("claude_fork_history = \"full\""), "{text}");
+        let back: IngestConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.claude_fork_history, ClaudeForkHistory::Full);
+    }
+
+    #[test]
+    fn accepts_only_the_two_modes() {
+        for (value, mode) in [
+            ("shared", ClaudeForkHistory::Shared),
+            ("full", ClaudeForkHistory::Full),
+        ] {
+            let config = parse(&format!("claude_fork_history = \"{value}\"")).unwrap();
+            assert_eq!(config.ingest.claude_fork_history, mode);
+            assert_eq!(value.parse::<ClaudeForkHistory>().unwrap(), mode);
+        }
+        for bad in ["\"Full\"", "\"own\"", "\"\"", "true", "1"] {
+            let err = parse(&format!("claude_fork_history = {bad}")).unwrap_err();
+            assert!(
+                err.to_string().contains("claude_fork_history"),
+                "{bad}: {err}"
+            );
+        }
+        assert!("Full".parse::<ClaudeForkHistory>().is_err());
+    }
+
+    #[test]
+    fn load_rejects_an_unknown_mode() {
+        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[ingest]\nclaude_fork_history = \"own\"\n").unwrap();
+        std::env::set_var("SECALL_CONFIG_PATH", &path);
+        let loaded = Config::load();
+        std::env::remove_var("SECALL_CONFIG_PATH");
+        assert!(loaded.is_err());
     }
 }

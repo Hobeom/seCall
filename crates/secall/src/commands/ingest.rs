@@ -5,8 +5,8 @@ use secall_core::{
     hooks::run_post_ingest_hook,
     ingest::{
         detect::{
-            detect_parser, find_claude_sessions, find_codex_sessions, find_gemini_sessions,
-            find_sessions_for_cwd,
+            detect_parser, detect_parser_with, find_claude_sessions, find_codex_sessions,
+            find_gemini_sessions, find_sessions_for_cwd,
         },
         duplicates::{resolve_duplicates, Duplicate},
         growth::{claim, plan, History, SourceCheck, SourceStat},
@@ -684,7 +684,7 @@ fn ingest_path(
     vector_tasks: &mut Vec<secall_core::ingest::Session>,
 ) {
     // detect_parser()를 한 번 호출 — 포맷 탐지와 라우팅을 동시에 결정
-    let parser = match detect_parser(session_path) {
+    let parser = match detect_parser_with(session_path, config.ingest.claude_fork_history) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(path = %session_path.display(), error = %e, "failed to detect session format");
