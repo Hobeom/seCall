@@ -2,7 +2,7 @@
 //! the indexed turns so an update touches only the rows that changed.
 use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use sha2::{Digest, Sha256};
@@ -21,7 +21,7 @@ pub struct SourceStat {
 impl SourceStat {
     pub fn read(path: &Path) -> std::io::Result<Self> {
         let meta = std::fs::metadata(path)?;
-        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let absolute = absolute_path(path).unwrap_or_else(|_| path.to_path_buf());
         Ok(Self {
             path: absolute.to_string_lossy().into_owned(),
             size: meta.len(),
@@ -32,6 +32,29 @@ impl SourceStat {
                 .and_then(|d| i64::try_from(d.as_nanos()).ok()),
         })
     }
+}
+
+/// `std::path::absolute` for the paths ingest sees, without its Rust 1.79
+/// requirement. A file that discovery finds and the same file named on the
+/// command line must give one stored path. Unlike `fs::canonicalize`,
+/// symlinks stay as named and Windows paths get no `\\?\` prefix.
+fn absolute_path(path: &Path) -> std::io::Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut absolute = PathBuf::new();
+    for component in joined.components() {
+        // Windows removes `dir\..` before it opens a path. POSIX does not,
+        // because `dir` may be a symlink.
+        if component == Component::ParentDir && cfg!(windows) {
+            absolute.pop();
+        } else {
+            absolute.push(component);
+        }
+    }
+    Ok(absolute)
 }
 
 /// The file state recorded when a session was last indexed.
@@ -520,6 +543,27 @@ mod tests {
             stored.check(&stat("/new/s.jsonl", 60, 6), "transcript"),
             SourceCheck::Changed
         );
+    }
+
+    #[test]
+    fn relative_and_absolute_names_give_one_source_path() {
+        let cwd = std::env::current_dir().unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let path = |p: &str| text(&absolute_path(Path::new(p)).unwrap());
+        let expected = text(&cwd.join("sessions").join("s.jsonl"));
+        assert_eq!(path("sessions/s.jsonl"), expected);
+        assert_eq!(path("./sessions/./s.jsonl"), expected);
+        assert_eq!(path(&expected), expected);
+        assert_eq!(
+            path(&format!("{}/./sessions//s.jsonl", cwd.display())),
+            expected
+        );
+        let up = path("other/../sessions/s.jsonl");
+        if cfg!(windows) {
+            assert_eq!(up, expected);
+        } else {
+            assert_eq!(up, text(&cwd.join("other/../sessions/s.jsonl")));
+        }
     }
 
     #[test]
