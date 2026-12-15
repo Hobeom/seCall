@@ -529,12 +529,17 @@ fn compile_classification_rules(config: &Config) -> Result<Vec<CompiledRule>> {
 /// codex 세션 중복/오픈 감지가 빗나가 매번 재인제스트되는 것을 막는다. 그래서
 /// codex 의 `fallback_session_id`(rollout- prefix + trailing uuid 정규화)를 그대로
 /// 공유한다. uuid 형태가 아닌 다른 1:1 파서 파일명은 그대로 유지된다.
+///
+/// Claude 하위 에이전트 파일의 stem(`agent-…`)은 저장 id 와 다르므로, 경로로
+/// 알 수 있으면 파서가 붙일 파생 id 를 힌트로 쓴다.
 fn fast_dedup_key(session_path: &Path) -> String {
-    session_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(secall_core::ingest::codex::fallback_session_id)
-        .unwrap_or_default()
+    secall_core::ingest::claude::subagent_session_id_from_path(session_path).unwrap_or_else(|| {
+        session_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(secall_core::ingest::codex::fallback_session_id)
+            .unwrap_or_default()
+    })
 }
 
 /// 세션 ID 의 앞 8자를 char 경계 안전하게 잘라 반환한다.
@@ -1374,6 +1379,28 @@ mod tests {
         // uuid 형태가 아닌 다른 1:1 파서 파일명은 그대로 유지된다.
         let p = Path::new("/home/u/sessions/session-xyz.jsonl");
         assert_eq!(fast_dedup_key(p).as_str(), "session-xyz");
+    }
+
+    #[test]
+    fn test_fast_dedup_key_maps_subagent_to_derived_id() {
+        // 이미 인제스트된 하위 에이전트 파일은 파싱 없이 skip 되어야 한다.
+        let session = "/home/u/.claude/projects/p/12345678-1111-4111-8111-111111111111";
+        for rel in [
+            "subagents/agent-shared.jsonl",
+            "subagents/workflows/wf_1/agent-shared.jsonl",
+        ] {
+            assert_eq!(
+                fast_dedup_key(&Path::new(session).join(rel)),
+                "316f171d-a793-8dce-8302-548843ee26e4"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fast_dedup_key_keeps_subagent_stem_outside_session_dir() {
+        // 상위 폴더가 세션 id 가 아니면 파서의 parent 는 레코드에서 오므로 예측하지 않는다.
+        let p = Path::new("/home/u/backup/subagents/agent-shared.jsonl");
+        assert_eq!(fast_dedup_key(p).as_str(), "agent-shared");
     }
 
     #[test]

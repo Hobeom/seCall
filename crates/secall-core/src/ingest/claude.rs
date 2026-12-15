@@ -81,6 +81,23 @@ pub fn subagent_session_id(parent: &str, agent: &str) -> String {
         .to_string()
 }
 
+/// The id [`parse_claude_jsonl`] gives a subagent transcript, predicted from its path.
+///
+/// The parser takes the parent from the records' `sessionId`, which in Claude Code's layout
+/// names the directory holding `subagents/`. `None` for other files, or when that directory
+/// is not named after a session id.
+pub fn subagent_session_id_from_path(path: &Path) -> Option<String> {
+    match classify_on_disk(path) {
+        ClaudeSessionFile::Subagent {
+            parent_dir: Some(parent),
+            agent,
+        } if parent.len() == 36 && uuid::Uuid::try_parse(&parent).is_ok() => {
+            Some(subagent_session_id(&parent, &agent))
+        }
+        _ => None,
+    }
+}
+
 pub struct ClaudeCodeParser;
 
 impl SessionParser for ClaudeCodeParser {
