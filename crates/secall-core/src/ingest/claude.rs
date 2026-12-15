@@ -7,11 +7,79 @@ use anyhow::{anyhow, Result};
 use chrono::DateTime;
 use regex::Regex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::types::{Action, AgentKind, Role, Session, TokenUsage, Turn};
 use super::SessionParser;
 
 const TOOL_OUTPUT_MAX_CHARS: usize = 1000;
+
+/// Where a file sits in Claude Code's `projects/` tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeSessionFile {
+    /// A session transcript outside any `subagents/` directory.
+    Main,
+    /// `<parent>/subagents/agent-<id>.jsonl` or
+    /// `<parent>/subagents/workflows/<wf>/agent-<id>.jsonl`.
+    Subagent {
+        /// Name of the directory that holds `subagents/`, normally the parent session id.
+        parent_dir: Option<String>,
+        /// File stem, including the `agent-` prefix.
+        agent: String,
+    },
+    /// Any other file under `subagents/`, such as a workflow's `journal.jsonl`.
+    Other,
+}
+
+pub fn classify_claude_file(path: &Path) -> ClaudeSessionFile {
+    let Some(subagents) = path
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.ends_with("subagents"))
+    else {
+        return ClaudeSessionFile::Main;
+    };
+    match path.file_stem().and_then(|s| s.to_str()) {
+        Some(agent)
+            if agent.starts_with("agent-") && path.extension().is_some_and(|e| e == "jsonl") =>
+        {
+            ClaudeSessionFile::Subagent {
+                parent_dir: subagents
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .map(String::from),
+                agent: agent.to_string(),
+            }
+        }
+        _ => ClaudeSessionFile::Other,
+    }
+}
+
+/// [`classify_claude_file`] for a file on disk. A relative path such as `agent-x.jsonl`,
+/// given from inside `subagents/`, shows the layout only once it is made absolute.
+fn classify_on_disk(path: &Path) -> ClaudeSessionFile {
+    if path.is_relative() {
+        if let Ok(cwd) = std::env::current_dir() {
+            return classify_claude_file(&cwd.join(path));
+        }
+    }
+    classify_claude_file(path)
+}
+
+/// Session id of a subagent transcript: a version 8 UUID made from the first 16 bytes of
+/// `sha256("secall/claude-subagent/v1\0" + parent + "\0" + agent)`.
+///
+/// Re-ingest finds the stored session by this id, so changing the formula would duplicate
+/// every subagent session already indexed.
+pub fn subagent_session_id(parent: &str, agent: &str) -> String {
+    let digest = Sha256::digest(format!("secall/claude-subagent/v1\0{parent}\0{agent}"));
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
 
 pub struct ClaudeCodeParser;
 
@@ -303,12 +371,19 @@ pub fn parse_claude_jsonl(path: &Path) -> Result<Session> {
         ));
     }
 
-    let id = session_id
-        .or_else(|| {
-            // Derive from filename if not in content
-            path.file_stem().and_then(|s| s.to_str()).map(String::from)
-        })
-        .unwrap_or_else(|| uuid_from_path(path));
+    // Subagent records carry the parent's sessionId; keeping it would merge the
+    // transcript into the parent session.
+    let id = match classify_on_disk(path) {
+        ClaudeSessionFile::Subagent { parent_dir, agent } => session_id
+            .or(parent_dir)
+            .map(|parent| subagent_session_id(&parent, &agent)),
+        ClaudeSessionFile::Main | ClaudeSessionFile::Other => session_id,
+    }
+    .or_else(|| {
+        // Derive from filename if not in content
+        path.file_stem().and_then(|s| s.to_str()).map(String::from)
+    })
+    .unwrap_or_else(|| uuid_from_path(path));
 
     // Derive project from cwd
     let project = cwd
@@ -693,5 +768,71 @@ mod tests {
         assert_eq!(strip_ansi("x\ry\n\tz\x07"), "xy\n\tz");
         // Plain text untouched.
         assert_eq!(strip_ansi("plain text 123"), "plain text 123");
+    }
+
+    const PARENT: &str = "12345678-1111-4111-8111-111111111111";
+    const SUBAGENT: &str = "316f171d-a793-8dce-8302-548843ee26e4";
+
+    fn write_transcript(path: &Path, session_id: Option<&str>) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut record = serde_json::json!({
+            "type": "user",
+            "timestamp": "2026-04-05T10:00:00Z",
+            "message": {"role": "user", "content": "Find the bug"},
+        });
+        if let Some(id) = session_id {
+            record["sessionId"] = id.into();
+        }
+        std::fs::write(path, format!("{record}\n")).unwrap();
+    }
+
+    #[test]
+    fn test_subagent_session_id_vector() {
+        let id = subagent_session_id(PARENT, "agent-shared");
+        assert_eq!(id, SUBAGENT);
+        // Vault note names keep only the first 8 characters of the id.
+        assert_ne!(id[..8], PARENT[..8]);
+    }
+
+    #[test]
+    fn test_subagent_transcripts_get_their_own_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join(format!("{PARENT}.jsonl"));
+        let subagents = dir.path().join(PARENT).join("subagents");
+        let direct = subagents.join("agent-shared.jsonl");
+        let workflow = subagents
+            .join("workflows")
+            .join("wf_1")
+            .join("agent-flow.jsonl");
+        for path in [&main, &direct, &workflow] {
+            write_transcript(path, Some(PARENT));
+        }
+
+        assert_eq!(parse_claude_jsonl(&main).unwrap().id, PARENT);
+        assert_eq!(parse_claude_jsonl(&direct).unwrap().id, SUBAGENT);
+        assert_eq!(
+            parse_claude_jsonl(&workflow).unwrap().id,
+            subagent_session_id(PARENT, "agent-flow")
+        );
+    }
+
+    #[test]
+    fn test_subagent_parent_comes_from_records_then_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let copied = dir
+            .path()
+            .join("22222222-2222-4222-8222-222222222222")
+            .join("subagents")
+            .join("agent-shared.jsonl");
+        write_transcript(&copied, Some(PARENT));
+        assert_eq!(parse_claude_jsonl(&copied).unwrap().id, SUBAGENT);
+
+        let unlabelled = dir
+            .path()
+            .join(PARENT)
+            .join("subagents")
+            .join("agent-shared.jsonl");
+        write_transcript(&unlabelled, None);
+        assert_eq!(parse_claude_jsonl(&unlabelled).unwrap().id, SUBAGENT);
     }
 }
