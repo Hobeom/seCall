@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 const PARENT: &str = "12345678-1111-4111-8111-111111111111";
 const SUBAGENT: &str = "316f171d-a793-8dce-8302-548843ee26e4";
+const WORKFLOW_AGENT: &str = "1a9ac62c-d14d-842f-91e6-44b40c5b5c77";
 
 fn transcript(sidechain: bool, question: &str, answer: &str) -> String {
     let mut text = String::new();
@@ -154,5 +155,34 @@ fn parent_and_subagent_stay_separate_in_either_order() {
         assert_eq!(session_ids(root), [PARENT, SUBAGENT]);
         assert_eq!(recall(root, "pelican"), [PARENT]);
         assert_eq!(recall(root, "walrus"), [SUBAGENT]);
+    }
+}
+
+#[test]
+fn directory_ingest_finds_subagents_only_when_enabled() {
+    for enabled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let projects = write_projects(root);
+        if enabled {
+            let output = secall(root)
+                .args(["config", "set", "ingest.claude_subagents", "true"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+
+        ingest(root, &projects);
+
+        if enabled {
+            assert_eq!(session_ids(root), [PARENT, WORKFLOW_AGENT, SUBAGENT]);
+            assert_eq!(recall(root, "heron"), [WORKFLOW_AGENT]);
+
+            let again = ingest(root, &projects);
+            assert_eq!(again["summary"]["ingested"], 0, "{again}");
+            assert_eq!(session_ids(root), [PARENT, WORKFLOW_AGENT, SUBAGENT]);
+        } else {
+            assert_eq!(session_ids(root), [PARENT]);
+        }
     }
 }

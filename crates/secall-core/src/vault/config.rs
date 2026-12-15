@@ -55,6 +55,9 @@ pub struct IngestConfig {
     pub tool_output_max_chars: usize,
     pub thinking_included: bool,
     pub classification: ClassificationConfig,
+    /// Also discover Claude Code subagent and workflow-agent transcripts under
+    /// `subagents/`. Off by default because they can far outnumber main sessions.
+    pub claude_subagents: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -334,6 +337,7 @@ impl Default for IngestConfig {
             tool_output_max_chars: 500,
             thinking_included: true,
             classification: ClassificationConfig::default(),
+            claude_subagents: false,
         }
     }
 }
