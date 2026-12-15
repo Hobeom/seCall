@@ -1,0 +1,152 @@
+name: Stable build
+
+on:
+  push:
+    branches: [stable]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  web-build:
+    name: Build web/dist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install + typecheck + build
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  test-windows:
+    name: Test (windows-latest)
+    needs: web-build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-stable-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-stable-test-
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Download web/dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      # Cargo 1.100 nests OUT_DIR under build/<crate>/<hash>/out. ort-sys
+      # rc.10 walks up three levels and copies DLLs into examples/ and deps/.
+      - name: Prepare ort-sys DLL destinations
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path 'target/debug/build/examples', 'target/debug/build/deps' | Out-Null
+
+      - name: cargo nextest run
+        run: cargo nextest run --workspace --no-fail-fast
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: web-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Download web/dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Prepare ort-sys DLL destinations
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path 'target/${{ matrix.target }}/release/build/examples', 'target/${{ matrix.target }}/release/build/deps' | Out-Null
+
+      - run: cargo build --release --target ${{ matrix.target }} -p secall
+
+      - name: Bundle ORT DLL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # ort-sys 2.0.0-rc.10 expects ONNX Runtime 1.22.0 (verified via build.rs ONNXRUNTIME_VERSION)
+          $ORT_VERSION = "1.22.0"
+          $URL = "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-win-x64-${ORT_VERSION}.zip"
+          Invoke-WebRequest -Uri $URL -OutFile ort.zip
+          Expand-Archive ort.zip -DestinationPath ort
+          Copy-Item "ort/onnxruntime-win-x64-${ORT_VERSION}/lib/onnxruntime.dll" `
+            "target/${{ matrix.target }}/release/"
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cd target/${{ matrix.target }}/release
+          tar czf "${{ github.workspace }}/secall-${{ matrix.target }}.tar.gz" secall
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cd target/${{ matrix.target }}/release
+          Compress-Archive -Path secall.exe, onnxruntime.dll `
+            -DestinationPath "${{ github.workspace }}/secall-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: secall-${{ matrix.target }}
+          path: secall-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 14
