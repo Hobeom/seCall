@@ -42,14 +42,23 @@ jobs:
           path: web/dist
           retention-days: 1
 
-  test-windows:
-    name: Test (windows-latest)
+  # Same checks as ci.yml, which runs only for main. Warnings fail here, never in the build job.
+  check:
+    name: Check & Test (${{ matrix.os }})
     needs: web-build
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: "-Dwarnings"
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Cache cargo registry & build
         uses: actions/cache@v4
@@ -58,9 +67,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-stable-test-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-stable-check-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-stable-test-
+            ${{ runner.os }}-stable-check-
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -76,12 +85,22 @@ jobs:
       # Cargo 1.100 nests OUT_DIR under build/<crate>/<hash>/out. ort-sys
       # rc.10 walks up three levels and copies DLLs into examples/ and deps/.
       - name: Prepare ort-sys DLL destinations
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path 'target/debug/build/examples', 'target/debug/build/deps' | Out-Null
 
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets
+
       - name: cargo nextest run
         run: cargo nextest run --workspace --no-fail-fast
+
+      - name: cargo test --doc
+        run: cargo test --doc --workspace
 
   build:
     name: Build ${{ matrix.target }}
