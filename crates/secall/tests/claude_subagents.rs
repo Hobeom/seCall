@@ -159,6 +159,44 @@ fn parent_and_subagent_stay_separate_in_either_order() {
 }
 
 #[test]
+fn subagent_copies_under_fork_directories_are_older_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let projects = write_projects(root);
+    let project = projects.join("-home-example-workspace-project");
+    let original = project
+        .join(PARENT)
+        .join("subagents")
+        .join("agent-shared.jsonl");
+    let text = fs::read_to_string(&original).unwrap();
+    let first_record = text.lines().next().unwrap();
+    for (fork, copy) in [
+        ("87654321-2222-4222-8222-222222222222", text.clone()),
+        (
+            "98765432-3333-4333-8333-333333333333",
+            format!("{first_record}\n"),
+        ),
+    ] {
+        let subagents = project.join(fork).join("subagents");
+        fs::create_dir_all(&subagents).unwrap();
+        fs::write(subagents.join("agent-shared.jsonl"), copy).unwrap();
+    }
+    let output = secall(root)
+        .args(["config", "set", "ingest.claude_subagents", "true"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    for run in 0..2 {
+        let report = ingest(root, &projects);
+        assert_eq!(report["summary"]["held"], 0, "run {run}: {report}");
+        assert_eq!(report["summary"]["updated"], 0, "run {run}: {report}");
+        assert_eq!(session_ids(root), [PARENT, WORKFLOW_AGENT, SUBAGENT]);
+    }
+    assert_eq!(recall(root, "walrus"), [SUBAGENT]);
+}
+
+#[test]
 fn directory_ingest_finds_subagents_only_when_enabled() {
     for enabled in [false, true] {
         let dir = tempfile::tempdir().unwrap();

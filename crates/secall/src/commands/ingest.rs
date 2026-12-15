@@ -631,8 +631,9 @@ fn compile_classification_rules(config: &Config) -> Result<Vec<CompiledRule>> {
 /// codex 의 `fallback_session_id`(rollout- prefix + trailing uuid 정규화)를 그대로
 /// 공유한다. uuid 형태가 아닌 다른 1:1 파서 파일명은 그대로 유지된다.
 ///
-/// Claude 하위 에이전트 파일의 stem(`agent-…`)은 저장 id 와 다르므로, 경로로
-/// 알 수 있으면 파서가 붙일 파생 id 를 힌트로 쓴다.
+/// Claude 하위 에이전트 파일의 stem(`agent-…`)은 저장 id 와 다르므로, 파서가
+/// 붙일 파생 id 를 힌트로 쓴다. 포크 폴더에 복사된 사본도 원본과 같은 키가 되어
+/// 중복 사본으로 처리된다.
 fn fast_dedup_key(session_path: &Path) -> String {
     secall_core::ingest::claude::subagent_session_id_from_path(session_path).unwrap_or_else(|| {
         session_path

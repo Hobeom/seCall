@@ -81,21 +81,32 @@ pub fn subagent_session_id(parent: &str, agent: &str) -> String {
         .to_string()
 }
 
-/// The id [`parse_claude_jsonl`] gives a subagent transcript, predicted from its path.
+/// The id [`parse_claude_jsonl`] gives a subagent transcript, without parsing all of it.
 ///
-/// The parser takes the parent from the records' `sessionId`, which in Claude Code's layout
-/// names the directory holding `subagents/`. `None` for other files, or when that directory
-/// is not named after a session id.
+/// The parent is the first user record's `sessionId`, as in the parser. The directory that
+/// holds `subagents/` is not enough: Claude Code copies a session's subagents into the
+/// directory of a fork, and those copies keep the original parent. Without a readable
+/// record the directory stands in, if it is named after a session id. `None` for other files.
 pub fn subagent_session_id_from_path(path: &Path) -> Option<String> {
-    match classify_on_disk(path) {
-        ClaudeSessionFile::Subagent {
-            parent_dir: Some(parent),
-            agent,
-        } if parent.len() == 36 && uuid::Uuid::try_parse(&parent).is_ok() => {
-            Some(subagent_session_id(&parent, &agent))
-        }
-        _ => None,
-    }
+    let ClaudeSessionFile::Subagent { parent_dir, agent } = classify_on_disk(path) else {
+        return None;
+    };
+    let parent = first_user_session_id(path).or_else(|| {
+        parent_dir.filter(|dir| dir.len() == 36 && uuid::Uuid::try_parse(dir).is_ok())
+    })?;
+    Some(subagent_session_id(&parent, &agent))
+}
+
+fn first_user_session_id(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    BufReader::new(file)
+        .lines()
+        .map_while(std::result::Result::ok)
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .find_map(|value| match value["type"].as_str() {
+            Some("user") => value["sessionId"].as_str().map(String::from),
+            _ => None,
+        })
 }
 
 pub struct ClaudeCodeParser;
@@ -1023,6 +1034,7 @@ mod tests {
             .join("agent-shared.jsonl");
         write_transcript(&copied, Some(PARENT));
         assert_eq!(parse_claude_jsonl(&copied).unwrap().id, SUBAGENT);
+        assert_eq!(subagent_session_id_from_path(&copied).unwrap(), SUBAGENT);
 
         let unlabelled = dir
             .path()
@@ -1031,5 +1043,9 @@ mod tests {
             .join("agent-shared.jsonl");
         write_transcript(&unlabelled, None);
         assert_eq!(parse_claude_jsonl(&unlabelled).unwrap().id, SUBAGENT);
+        assert_eq!(
+            subagent_session_id_from_path(&unlabelled).unwrap(),
+            SUBAGENT
+        );
     }
 }
