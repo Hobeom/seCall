@@ -175,17 +175,23 @@ pub async fn run(
     // vault에 저장 — host suffix 로 머신간 conflict 회피
     let log_dir = config.vault.path.join("log");
     std::fs::create_dir_all(&log_dir)?;
-    let host = gethostname::gethostname()
-        .to_string_lossy()
-        .split('.')
-        .next()
-        .unwrap_or("unknown")
-        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let os_host = gethostname::gethostname().to_string_lossy().to_string();
+    let host = log_host_suffix(config.ingest.host_override(), &os_host);
     let log_path = log_dir.join(format!("{}--{}.md", target_date, host));
     std::fs::write(&log_path, &body)?;
     eprintln!("Saved to {}", log_path.display());
 
     Ok(())
+}
+
+/// A configured host is used verbatim (dots included) so two machines named `pc.home` and
+/// `pc.work` keep distinct log files; only the OS hostname is cut at its first dot.
+fn log_host_suffix(configured: Option<&str>, os_host: &str) -> String {
+    match configured.filter(|h| !h.is_empty()) {
+        Some(configured) => configured,
+        None => os_host.split('.').next().unwrap_or("unknown"),
+    }
+    .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
 }
 
 pub fn resolve_backend_name(config: &Config, cli_backend: Option<&str>) -> String {
@@ -448,6 +454,14 @@ pub(crate) fn generate_template(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn log_host_suffix_keeps_configured_dots_and_shortens_os_host() {
+        assert_eq!(log_host_suffix(Some("pc.home"), "box.lan"), "pc.home");
+        assert_eq!(log_host_suffix(None, "box.lan"), "box");
+        assert_eq!(log_host_suffix(Some(""), "box.lan"), "box");
+        assert_eq!(log_host_suffix(Some("a:b"), "x"), "a_b");
+    }
+
     use super::*;
     use std::collections::BTreeMap;
 

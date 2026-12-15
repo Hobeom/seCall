@@ -381,6 +381,7 @@ pub async fn ingest_sessions(
     // BM25/vault 완료 후 벡터 임베딩을 일괄 처리하기 위한 수집 목록.
     let mut vector_tasks: Vec<secall_core::ingest::Session> = Vec::new();
 
+    config.ingest.validate()?;
     let compiled_rules = compile_classification_rules(config)?;
 
     let total_paths = paths.len();
@@ -1033,6 +1034,10 @@ fn ingest_single_session(
     error_details: &mut Vec<IngestError>,
     hook_failures: &mut usize,
 ) {
+    if let Some(host) = config.ingest.host_override() {
+        session.host = Some(host.to_string());
+    }
+
     // P49: TMPDIR / secall 자기참조 노이즈 세션 차단
     if let Some(reason) = secall_core::ingest::is_noise_session(&session) {
         tracing::info!(
