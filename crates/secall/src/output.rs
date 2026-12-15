@@ -54,11 +54,13 @@ pub fn print_ingest_result(
     session: &secall_core::ingest::Session,
     vault_path: &std::path::Path,
     stats: &secall_core::search::IndexStats,
+    updated: bool,
     format: &OutputFormat,
 ) {
     match format {
         OutputFormat::Text => {
-            println!("✓ Ingested session: {}", short_id(&session.id));
+            let verb = if updated { "Updated" } else { "Ingested" };
+            println!("✓ {verb} session: {}", short_id(&session.id));
             println!(
                 "  Project: {}",
                 session.project.as_deref().unwrap_or("unknown")
@@ -79,7 +81,7 @@ pub fn print_ingest_result(
         OutputFormat::Json => {
             // JSON 모드에서는 세션별 이벤트를 출력하지 않음.
             // run()에서 단일 summary JSON을 출력하여 top-level JSON 문서가 하나만 나오도록 함.
-            let _ = (session, vault_path, stats);
+            let _ = (session, vault_path, stats, updated);
         }
     }
 }

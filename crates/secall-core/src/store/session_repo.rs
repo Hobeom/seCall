@@ -21,16 +21,8 @@ pub struct SessionIndex<'a> {
 }
 
 impl SessionIndex<'_> {
-    /// Only remove the previous rows once the replacement note is staged.
-    pub fn finish<T>(
-        self,
-        session_id: &str,
-        replace: bool,
-        index: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        if replace {
-            self.db.delete_session_rows(session_id)?;
-        }
+    /// Run `index` and commit. Dropping the guard instead rolls back.
+    pub fn finish<T>(self, session_id: &str, index: impl FnOnce() -> Result<T>) -> Result<T> {
         let value = index()?;
         if !self.db.session_exists(session_id)? {
             return Err(SecallError::SessionNotFound(session_id.to_owned()));
@@ -1653,7 +1645,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_prefix_owner_survives_delete_and_failed_replacement_in_both_orders() {
+    fn claude_prefix_owner_survives_delete_and_failed_update_in_both_orders() {
         use crate::store::SessionRepo;
         for (owner, dependent) in [("parent", "child"), ("child", "parent")] {
             let db = Database::open_memory().unwrap();
@@ -1673,8 +1665,8 @@ mod tests {
             assert!(db.delete_session_full(owner).is_err());
             assert!(db.delete_session(owner).is_err());
             let failed: crate::error::Result<()> =
-                db.begin_session_index().unwrap().finish(owner, true, || {
-                    assert!(!db.session_exists(owner)?);
+                db.begin_session_index().unwrap().finish(owner, || {
+                    assert!(db.clear_session_fts(owner)? > 0);
                     Err(anyhow::anyhow!("injected index failure").into())
                 });
             assert!(failed.is_err());

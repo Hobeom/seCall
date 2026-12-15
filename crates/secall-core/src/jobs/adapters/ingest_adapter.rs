@@ -23,11 +23,14 @@
 //!
 //! ## Outcome 사양 (`IngestOutcome`)
 //! - `ingested: usize`
+//! - `updated: usize` — 제자리에서 갱신된 기존 세션 수
 //! - `skipped: usize`
 //! - `errors: usize`
+//! - `held: usize` — 저장된 세션과 어긋나 보류된 source 수
 //! - `skipped_min_turns: usize`
 //! - `hook_failures: usize`
 //! - `new_session_ids: Vec<String>` — 그래프 자동 증분에 사용
+//! - `updated_session_ids: Vec<String>` — 그래프 자동 증분에 함께 사용
 //! - `graph_nodes_added`, `graph_edges_added: Option<usize>`
 //!
 //! ## Phase 흐름

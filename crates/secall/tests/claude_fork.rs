@@ -455,7 +455,7 @@ fn owner_cannot_be_deleted_between_fork_verification_and_commit() {
     let tx = first.begin_session_index().unwrap();
     first.prepare_claude_fork(&mut child, &mut source).unwrap();
     assert!(other.delete_session_full(MAIN).is_err());
-    tx.finish(FORK, false, || {
+    tx.finish(FORK, || {
         first.insert_session(&child)?;
         first.save_claude_source(FORK, &source)
     })
