@@ -553,7 +553,7 @@ async fn run_auto_ingest(
     let vector_indexer = secall_core::search::vector::create_vector_indexer(config).await;
     let engine = SearchEngine::new(Bm25Indexer::new(tok), vector_indexer);
 
-    let mut paths = find_claude_sessions(None)?;
+    let mut paths = find_claude_sessions(None, config.ingest.claude_subagents)?;
     paths.extend(find_codex_sessions(None)?);
     paths.extend(find_gemini_sessions(None)?);
 

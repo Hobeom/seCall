@@ -716,6 +716,11 @@ pub fn run_set(key: &str, value: &str) -> Result<()> {
             })?;
             config.output.timezone = value.to_string();
         }
+        "ingest.claude_subagents" => {
+            config.ingest.claude_subagents = value
+                .parse()
+                .context("ingest.claude_subagents must be true or false")?;
+        }
         _ if key.starts_with("wiki.backends.") => {
             set_wiki_backend_key(&mut config, key, value)?;
         }

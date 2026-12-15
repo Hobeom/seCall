@@ -4,9 +4,14 @@ use std::path::Path;
 use anyhow::{anyhow, Result};
 
 use super::{
-    chatgpt::ChatGptParser, claude::ClaudeCodeParser, claude_ai::ClaudeAiParser,
-    codex::CodexParser, gemini::GeminiParser, gemini_web::GeminiWebParser,
-    opencode::OpenCodeParser, SessionParser,
+    chatgpt::ChatGptParser,
+    claude::{classify_claude_file, ClaudeCodeParser, ClaudeSessionFile},
+    claude_ai::ClaudeAiParser,
+    codex::CodexParser,
+    gemini::GeminiParser,
+    gemini_web::GeminiWebParser,
+    opencode::OpenCodeParser,
+    SessionParser,
 };
 
 pub fn detect_parser(path: &Path) -> Result<Box<dyn SessionParser>> {
@@ -136,23 +141,30 @@ pub fn detect_parser(path: &Path) -> Result<Box<dyn SessionParser>> {
 }
 
 /// Directory names that never hold real top-level session files and whose
-/// subtrees must be pruned during discovery. `subagents` holds tunaFlow
-/// workflow artifacts (journal.jsonl / agent-*.jsonl) that would otherwise be
-/// mis-ingested as spurious sessions; `.git` / `node_modules` are noise.
-fn is_pruned_dir(entry: &walkdir::DirEntry) -> bool {
+/// subtrees must be pruned during discovery. `subagents` holds Claude Code
+/// subagent and workflow transcripts next to workflow `journal.jsonl` files,
+/// and is walked only when `walk_subagents` is set; `.git` / `node_modules`
+/// are noise.
+fn is_pruned_dir(entry: &walkdir::DirEntry, walk_subagents: bool) -> bool {
     // depth 0 = walk 루트 자체. 루트가 우연히 subagents/.git 등으로 명명돼도
     // prune 하면 전체 탐색이 즉시 중단되므로, 루트는 항상 제외(리뷰 반영).
     entry.depth() > 0
         && entry.file_type().is_dir()
-        && entry
-            .file_name()
-            .to_str()
-            .map(|n| matches!(n, "subagents" | ".git" | "node_modules"))
-            .unwrap_or(false)
+        && match entry.file_name().to_str() {
+            Some("subagents") => !walk_subagents,
+            Some(".git" | "node_modules") => true,
+            _ => false,
+        }
 }
 
-/// Find all Claude Code session files under the given base directory
-pub fn find_claude_sessions(base: Option<&Path>) -> Result<Vec<std::path::PathBuf>> {
+/// Find all Claude Code session files under the given base directory.
+///
+/// With `include_subagents`, also returns the subagent and workflow-agent
+/// transcripts under `subagents/`, but no other file there.
+pub fn find_claude_sessions(
+    base: Option<&Path>,
+    include_subagents: bool,
+) -> Result<Vec<std::path::PathBuf>> {
     let default_base;
     let base = match base {
         Some(b) => b,
@@ -172,11 +184,16 @@ pub fn find_claude_sessions(base: Option<&Path>) -> Result<Vec<std::path::PathBu
     let mut paths = Vec::new();
     for entry in walkdir::WalkDir::new(base)
         .into_iter()
-        .filter_entry(|e| !is_pruned_dir(e))
+        .filter_entry(|e| !is_pruned_dir(e, include_subagents))
         .filter_map(|e| e.ok())
     {
         let p = entry.path();
-        if p.extension().map(|e| e == "jsonl").unwrap_or(false) {
+        // Classify below `base`: only a `subagents` directory the walk entered is
+        // opt-in, not one the caller passed as (or above) `base`.
+        let in_walk = p.strip_prefix(base).unwrap_or(p);
+        if p.extension().map(|e| e == "jsonl").unwrap_or(false)
+            && classify_claude_file(in_walk) != ClaudeSessionFile::Other
+        {
             paths.push(p.to_path_buf());
         }
     }
@@ -204,7 +221,7 @@ pub fn find_codex_sessions(base: Option<&Path>) -> Result<Vec<std::path::PathBuf
     let mut paths = Vec::new();
     for entry in walkdir::WalkDir::new(base)
         .into_iter()
-        .filter_entry(|e| !is_pruned_dir(e))
+        .filter_entry(|e| !is_pruned_dir(e, false))
         .filter_map(|e| e.ok())
     {
         let p = entry.path();
@@ -236,7 +253,7 @@ pub fn find_gemini_sessions(base: Option<&Path>) -> Result<Vec<std::path::PathBu
     let mut paths = Vec::new();
     for entry in walkdir::WalkDir::new(base)
         .into_iter()
-        .filter_entry(|e| !is_pruned_dir(e))
+        .filter_entry(|e| !is_pruned_dir(e, false))
         .filter_map(|e| e.ok())
     {
         let p = entry.path();
@@ -252,14 +269,17 @@ pub fn find_gemini_sessions(base: Option<&Path>) -> Result<Vec<std::path::PathBu
 }
 
 /// Find session files for a specific cwd (Claude Code only)
-pub fn find_sessions_for_cwd(cwd: &Path) -> Result<Vec<std::path::PathBuf>> {
+pub fn find_sessions_for_cwd(
+    cwd: &Path,
+    include_subagents: bool,
+) -> Result<Vec<std::path::PathBuf>> {
     let encoded = encode_cwd(cwd);
     let base = dirs::home_dir()
         .ok_or_else(|| anyhow!("cannot determine home directory"))?
         .join(".claude")
         .join("projects")
         .join(&encoded);
-    find_claude_sessions(Some(&base))
+    find_claude_sessions(Some(&base), include_subagents)
 }
 
 /// Encode a path as Claude Code project directory name (/ → -)
@@ -409,8 +429,34 @@ mod tests {
         make_jsonl_file(&wf, "journal.jsonl", &[r#"{"foo":"bar"}"#]);
         make_jsonl_file(&wf, "agent-planner.jsonl", &[r#"{"foo":"bar"}"#]);
 
-        let found = find_claude_sessions(Some(&projects)).unwrap();
+        let found = find_claude_sessions(Some(&projects), false).unwrap();
         assert_eq!(found, vec![real]);
+    }
+
+    #[test]
+    fn test_find_claude_sessions_includes_subagent_transcripts_on_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = tmp.path().join(".claude").join("projects");
+        let hash = projects.join("-Users-me-proj");
+        let subagents = hash
+            .join("11111111-2222-3333-4444-555555555555")
+            .join("subagents");
+        let wf = subagents.join("workflows").join("wf_x");
+        std::fs::create_dir_all(&wf).unwrap();
+
+        let record = [r#"{"sessionId":"abc","type":"user","message":{}}"#];
+        let mut expected = vec![
+            make_jsonl_file(&hash, "11111111-2222-3333-4444-555555555555.jsonl", &record),
+            make_jsonl_file(&subagents, "agent-a1.jsonl", &record),
+            make_jsonl_file(&wf, "agent-planner.jsonl", &record),
+        ];
+        make_jsonl_file(&subagents, "agent-a1.meta.json", &[r#"{"agentType":"x"}"#]);
+        make_jsonl_file(&wf, "journal.jsonl", &[r#"{"type":"launched"}"#]);
+
+        let mut found = find_claude_sessions(Some(&projects), true).unwrap();
+        found.sort();
+        expected.sort();
+        assert_eq!(found, expected);
     }
 
     #[test]
