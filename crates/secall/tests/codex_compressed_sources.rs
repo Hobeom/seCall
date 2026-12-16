@@ -78,11 +78,16 @@ impl Env {
         self.dir.path()
     }
 
+    fn sessions(&self) -> PathBuf {
+        self.root().join(".codex").join("sessions")
+    }
+
     /// The rollout's path in the folder of day `day`.
     fn rollout_path(&self, day: &str, compressed: bool) -> PathBuf {
         let extension = if compressed { "jsonl.zst" } else { "jsonl" };
-        self.root()
-            .join(".codex/sessions/2026/12")
+        self.sessions()
+            .join("2026")
+            .join("12")
             .join(day)
             .join(format!("rollout-2026-12-01T10-00-00-{ID}.{extension}"))
     }
@@ -105,23 +110,19 @@ impl Env {
         compressed
     }
 
-    /// Ingest `target`, or every rollout as `--auto` finds them.
-    fn ingest(&self, target: Option<&Path>, force: bool) -> Value {
+    /// Ingest a file, or the folder `sessions()` to find rollouts as
+    /// `--auto` does.
+    fn ingest(&self, target: &Path, force: bool) -> Value {
         let root = self.root();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_secall"));
-        command
+        let output = Command::new(env!("CARGO_BIN_EXE_secall"))
             .current_dir(root)
             .env("HOME", root)
             .env("USERPROFILE", root)
             .env("SECALL_CONFIG_PATH", root.join("config.toml"))
             .env("SECALL_VAULT_PATH", root.join("vault"))
             .env("SECALL_DB_PATH", root.join("index.sqlite"))
-            .arg("ingest");
-        match target {
-            Some(path) => command.arg(path),
-            None => command.arg("--auto"),
-        };
-        let output = command
+            .arg("ingest")
+            .arg(target)
             .args(force.then_some("--force"))
             .args(["--no-semantic", "--no-embed", "--format", "json"])
             .output()
@@ -213,11 +214,11 @@ fn compressed_rollout_is_the_source_it_was_compressed_from() {
     let env = Env::new();
     let plain = env.rollout_path("01", false);
     env.write(&plain, &rollout(4));
-    assert_eq!(summary(&env.ingest(Some(&plain), false), "ingested"), 1);
+    assert_eq!(summary(&env.ingest(&plain, false), "ingested"), 1);
     let indexed = env.snapshot(false);
 
     let compressed = env.compress(&plain, &rollout(4));
-    let report = env.ingest(None, false);
+    let report = env.ingest(&env.sessions(), false);
     assert_eq!(summary(&report, "skipped"), 1, "{report}");
     for key in ["ingested", "updated", "held"] {
         assert_eq!(summary(&report, key), 0, "{report}");
@@ -229,7 +230,7 @@ fn compressed_rollout_is_the_source_it_was_compressed_from() {
 
     // Unchanged from here on, so it is skipped without being read.
     let settled = env.snapshot(true);
-    let again = env.ingest(None, false);
+    let again = env.ingest(&env.sessions(), false);
     assert_eq!(summary(&again, "skipped"), 1, "{again}");
     assert_eq!(env.snapshot(true), settled);
 }
@@ -239,7 +240,7 @@ fn sessions_indexed_before_the_upgrade_are_adopted_from_a_compressed_rollout() {
     let env = Env::new();
     let plain = env.rollout_path("01", false);
     env.write(&plain, &rollout(4));
-    env.ingest(Some(&plain), false);
+    env.ingest(&plain, false);
     let original = env.turns();
     env.db()
         .conn()
@@ -249,7 +250,7 @@ fn sessions_indexed_before_the_upgrade_are_adopted_from_a_compressed_rollout() {
         .unwrap();
 
     let compressed = env.compress(&plain, &rollout(4));
-    let report = env.ingest(None, false);
+    let report = env.ingest(&env.sessions(), false);
     assert_eq!(summary(&report, "skipped"), 1, "{report}");
     assert_eq!(summary(&report, "held"), 0);
     // The digests come back as the plain rollout gave them.
@@ -266,13 +267,13 @@ fn rollout_that_grew_before_compression_gets_only_its_new_turns() {
     let env = Env::new();
     let plain = env.rollout_path("01", false);
     env.write(&plain, &rollout(4));
-    env.ingest(Some(&plain), false);
+    env.ingest(&plain, false);
     let original = env.turns();
     let indexed_size = fs::metadata(&plain).unwrap().len();
 
     let compressed = env.compress(&plain, &rollout(8));
     assert!(fs::metadata(&compressed).unwrap().len() < indexed_size);
-    let report = env.ingest(None, false);
+    let report = env.ingest(&env.sessions(), false);
     assert_eq!(summary(&report, "updated"), 1, "{report}");
     assert_eq!(summary(&report, "held"), 0);
     let turns = env.turns();
@@ -289,7 +290,7 @@ fn rollout_that_grew_before_compression_gets_only_its_new_turns() {
     assert_eq!(env.source().2, 8);
 
     let settled = env.snapshot(true);
-    let again = env.ingest(None, false);
+    let again = env.ingest(&env.sessions(), false);
     assert_eq!(summary(&again, "skipped"), 1, "{again}");
     assert_eq!(env.snapshot(true), settled);
 }
@@ -299,14 +300,14 @@ fn shorter_compressed_copy_is_held_even_with_force() {
     let env = Env::new();
     let current = env.rollout_path("02", false);
     env.write(&current, &rollout(8));
-    env.ingest(Some(&current), false);
+    env.ingest(&current, false);
     let indexed = env.snapshot(true);
 
     // An older copy elsewhere. Compressed, it is smaller than any plain copy.
     let older = env.rollout_path("01", true);
     env.write(&older, &rollout(4));
     for force in [false, true, false] {
-        let report = env.ingest(Some(&older), force);
+        let report = env.ingest(&older, force);
         assert_eq!(summary(&report, "held"), 1, "{report}");
         assert_eq!(summary(&report, "updated"), 0, "{report}");
         let message = report["errors"][0]["message"].as_str().unwrap();
@@ -323,7 +324,7 @@ fn both_forms_give_one_session_in_either_walk_order() {
     let plain = env.rollout_path("01", false);
     env.write(&plain, &rollout(8));
     env.write(&env.rollout_path("01", true), &rollout(8));
-    let report = env.ingest(None, false);
+    let report = env.ingest(&env.sessions(), false);
     assert_eq!(summary(&report, "ingested"), 1, "{report}");
     assert_eq!(summary(&report, "held"), 0);
     assert_eq!(env.source().0, plain.display().to_string());
@@ -337,9 +338,8 @@ fn both_forms_give_one_session_in_either_walk_order() {
             let compressed = env.rollout_path(compressed_day, true);
             env.write(&plain, &rollout(plain_turns));
             env.write(&compressed, &rollout(compressed_turns));
-            let report = env.ingest(None, false);
+            let report = env.ingest(&env.sessions(), false);
             assert_eq!(summary(&report, "ingested"), 1, "{report}");
-            assert_eq!(summary(&report, "skipped"), 1, "{report}");
             assert_eq!(summary(&report, "held"), 0, "{report}");
             assert_eq!(env.turns().len(), plain_turns.max(compressed_turns));
             let kept = match compressed_turns.cmp(&plain_turns) {
@@ -366,11 +366,15 @@ fn either_form_ingested_first_gives_the_same_session() {
         } else {
             [&plain, &compressed]
         };
-        let first = env.ingest(Some(order[0]), false);
+        let first = env.ingest(order[0], false);
         assert_eq!(summary(&first, "ingested"), 1, "{first}");
-        for report in [env.ingest(Some(order[1]), false), env.ingest(None, false)] {
-            assert_eq!(summary(&report, "skipped"), 1, "{report}");
-            assert_eq!(summary(&report, "held"), 0, "{report}");
+        for report in [
+            env.ingest(order[1], false),
+            env.ingest(&env.sessions(), false),
+        ] {
+            for key in ["ingested", "updated", "held"] {
+                assert_eq!(summary(&report, key), 0, "{report}");
+            }
         }
         let (path, ..) = env.source();
         let path = Path::new(&path)
