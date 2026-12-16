@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::io::BufRead;
+use std::ffi::OsStr;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
@@ -31,7 +32,7 @@ impl SessionParser for CodexParser {
     fn can_parse(&self, path: &Path) -> bool {
         let path_str = path.to_string_lossy();
         (path_str.contains("/.codex/sessions/") || path_str.contains("\\.codex\\sessions\\"))
-            && path.extension().map(|e| e == "jsonl").unwrap_or(false)
+            && is_rollout_file(path)
     }
 
     fn parse(&self, path: &Path) -> crate::error::Result<Session> {
@@ -118,11 +119,11 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
 
 fn parse_codex_jsonl_with_fork(path: &Path) -> Result<(Session, Option<CodexFork>)> {
     // Extract session ID from filename. Real codex files are named
-    // `rollout-<timestamp>-<uuid>.jsonl` and the timestamp itself contains
-    // hyphens (e.g. `2026-02-15T09-20-58`), so a bare `strip_prefix("rollout-")`
-    // would leave the timestamp glued to the uuid — see fallback_session_id.
-    let session_id = path
-        .file_stem()
+    // `rollout-<timestamp>-<uuid>.jsonl` (`.jsonl.zst` once compressed) and the
+    // timestamp itself contains hyphens (e.g. `2026-02-15T09-20-58`), so a bare
+    // `strip_prefix("rollout-")` would leave the timestamp glued to the uuid —
+    // see fallback_session_id.
+    let session_id = rollout_stem(path)
         .and_then(|s| s.to_str())
         .map(fallback_session_id)
         .ok_or_else(|| anyhow!("invalid codex session filename: {}", path.display()))?;
@@ -136,7 +137,11 @@ fn parse_codex_jsonl_with_fork(path: &Path) -> Result<(Session, Option<CodexFork
             let duration = st.duration_since(std::time::UNIX_EPOCH).ok()?;
             DateTime::from_timestamp(duration.as_secs() as i64, duration.subsec_nanos())
         });
-    let reader = std::io::BufReader::new(file);
+    let reader: Box<dyn BufRead> = if is_compressed_rollout(path) {
+        Box::new(BufReader::new(zstd::stream::read::Decoder::new(file)?))
+    } else {
+        Box::new(BufReader::new(file))
+    };
 
     let mut turns: Vec<Turn> = Vec::new();
     let mut pending_calls: HashMap<String, (usize, usize)> = HashMap::new();
@@ -383,6 +388,32 @@ fn is_injected_context(content: &str) -> bool {
         || trimmed.starts_with("# AGENTS.md instructions")
 }
 
+/// Codex compresses older rollouts in place to `<name>.jsonl.zst`. The
+/// compressed file holds the same session.
+pub fn is_compressed_rollout(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("zst"))
+        && path
+            .file_stem()
+            .map(|stem| Path::new(stem).extension() == Some(OsStr::new("jsonl")))
+            .unwrap_or(false)
+}
+
+/// A rollout in either form: `<name>.jsonl` or `<name>.jsonl.zst`.
+pub fn is_rollout_file(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("jsonl")) || is_compressed_rollout(path)
+}
+
+/// `Path::file_stem` of the uncompressed name, so `<name>.jsonl` and
+/// `<name>.jsonl.zst` both give `<name>`.
+pub fn rollout_stem(path: &Path) -> Option<&OsStr> {
+    let stem = path.file_stem()?;
+    if is_compressed_rollout(path) {
+        Path::new(stem).file_stem()
+    } else {
+        Some(stem)
+    }
+}
+
 /// Derive a fallback session id from a codex rollout filename stem.
 ///
 /// Real files are named `rollout-<timestamp>-<uuid>.jsonl` where the timestamp
@@ -568,6 +599,10 @@ mod tests {
         let parser = CodexParser;
         let p = Path::new("/Users/user/.codex/sessions/2026/04/06/rollout-abc.jsonl");
         assert!(parser.can_parse(p));
+        let compressed = Path::new("/Users/user/.codex/sessions/2026/04/06/rollout-abc.jsonl.zst");
+        assert!(parser.can_parse(compressed));
+        let other_zst = Path::new("/Users/user/.codex/sessions/2026/04/06/rollout-abc.zst");
+        assert!(!parser.can_parse(other_zst));
         let p2 = Path::new("/Users/user/.claude/projects/proj/session.jsonl");
         assert!(!parser.can_parse(p2));
         // non-jsonl extension should not match
@@ -858,5 +893,103 @@ mod tests {
         drop(f);
         let session = parse_codex_jsonl(&path).unwrap();
         assert_eq!(session.id, "019c5eac-081b-7011-a172-049b28bae864");
+    }
+
+    fn jsonl<S: AsRef<str>>(lines: &[S]) -> String {
+        lines.iter().map(|l| format!("{}\n", l.as_ref())).collect()
+    }
+
+    /// `<name>.jsonl` 과 같은 내용을 압축한 `<name>.jsonl.zst` 를 함께 만든다.
+    fn write_both_forms(
+        dir: &Path,
+        name: &str,
+        body: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let plain = dir.join(format!("{name}.jsonl"));
+        std::fs::write(&plain, body).unwrap();
+        let compressed = dir.join(format!("{name}.jsonl.zst"));
+        std::fs::write(&compressed, zstd::encode_all(body.as_bytes(), 0).unwrap()).unwrap();
+        (plain, compressed)
+    }
+
+    #[test]
+    fn test_codex_compressed_rollout_parses_like_plain() {
+        // zstd 블록(128 KiB)보다 긴 줄은 디코더가 여러 번에 나눠 넘긴다.
+        let long_output = "x".repeat(300 * 1024);
+        let output_line = format!(
+            r#"{{"timestamp":"2026-04-05T10:00:04Z","type":"response_item","payload":{{"type":"function_call_output","call_id":"call-1","output":"{long_output}"}}}}"#
+        );
+        let body = jsonl(&[
+            r#"{"type":"session_meta","payload":{"id":"zst-meta","timestamp":"2026-04-05T10:00:00Z","cwd":"/home/example/proj"}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"ls 실행"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:02Z","type":"response_item","payload":{"type":"reasoning","content":null,"summary":[]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:03Z","type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"call-1","arguments":"{\"command\":\"ls\"}"}}"#,
+            output_line.as_str(),
+            r#"{"timestamp":"2026-04-05T10:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"완료했습니다"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:06Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"고마워"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:07Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"네"}]}}"#,
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let (plain, compressed) =
+            write_both_forms(dir.path(), "rollout-2026-04-05T10-00-00-zst", &body);
+
+        let plain = parse_codex_jsonl(&plain).unwrap();
+        let compressed = parse_codex_jsonl(&compressed).unwrap();
+        assert_eq!(compressed.turns.len(), 4);
+        assert_eq!(
+            serde_json::to_value(&compressed).unwrap(),
+            serde_json::to_value(&plain).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_codex_compressed_fallback_id_matches_plain() {
+        // session_meta 가 없으면 id 는 파일명에서 나온다. `x.jsonl.zst` 의
+        // file_stem 은 `x.jsonl` 이다.
+        let body = jsonl(&[
+            r#"{"timestamp":"2026-02-15T09:20:59Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"real question"}]}}"#,
+            r#"{"timestamp":"2026-02-15T09:21:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}"#,
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let (plain, compressed) = write_both_forms(
+            dir.path(),
+            "rollout-2026-02-15T09-20-58-019c5eac-081b-7011-a172-049b28bae864",
+            &body,
+        );
+        let uuid = "019c5eac-081b-7011-a172-049b28bae864";
+        assert_eq!(parse_codex_jsonl(&plain).unwrap().id, uuid);
+        assert_eq!(parse_codex_jsonl(&compressed).unwrap().id, uuid);
+    }
+
+    #[test]
+    fn test_codex_corrupt_compressed_rollout_is_parse_error() {
+        // 여러 블록에 걸칠 만큼 길게: 잘린 지점 앞의 온전한 턴이 이미 디코딩된
+        // 뒤에도 부분 세션이 아니라 오류여야 한다.
+        let mut lines = vec![r#"{"type":"session_meta","payload":{"id":"cut"}}"#.to_string()];
+        for i in 0..2000 {
+            lines.push(format!(
+                r#"{{"timestamp":"2026-04-05T10:00:01Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"question {i}"}}]}}}}"#
+            ));
+            lines.push(format!(
+                r#"{{"timestamp":"2026-04-05T10:00:02Z","type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"answer {i}"}}]}}}}"#
+            ));
+        }
+        let body = jsonl(&lines);
+        let compressed = zstd::encode_all(body.as_bytes(), 0).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let truncated = dir.path().join("rollout-truncated.jsonl.zst");
+        std::fs::write(&truncated, &compressed[..compressed.len() / 2]).unwrap();
+        let not_zstd = dir.path().join("rollout-not-zstd.jsonl.zst");
+        std::fs::write(&not_zstd, &body).unwrap();
+
+        for path in [&truncated, &not_zstd] {
+            match CodexParser.parse(path) {
+                Err(crate::error::SecallError::Parse { path: reported, .. }) => {
+                    assert_eq!(reported, path.to_string_lossy());
+                }
+                other => panic!("{}: expected a parse error, got {other:?}", path.display()),
+            }
+        }
     }
 }

@@ -630,14 +630,14 @@ fn compile_classification_rules(config: &Config) -> Result<Vec<CompiledRule>> {
 /// codex 세션 중복/오픈 감지가 빗나가 매번 재인제스트되는 것을 막는다. 그래서
 /// codex 의 `fallback_session_id`(rollout- prefix + trailing uuid 정규화)를 그대로
 /// 공유한다. uuid 형태가 아닌 다른 1:1 파서 파일명은 그대로 유지된다.
+/// 압축된 rollout(`.jsonl.zst`)도 `rollout_stem` 으로 같은 stem 을 얻는다.
 ///
 /// Claude 하위 에이전트 파일의 stem(`agent-…`)은 저장 id 와 다르므로, 파서가
 /// 붙일 파생 id 를 힌트로 쓴다. 포크 폴더에 복사된 사본도 원본과 같은 키가 되어
 /// 중복 사본으로 처리된다.
 fn fast_dedup_key(session_path: &Path) -> String {
     secall_core::ingest::claude::subagent_session_id_from_path(session_path).unwrap_or_else(|| {
-        session_path
-            .file_stem()
+        secall_core::ingest::codex::rollout_stem(session_path)
             .and_then(|s| s.to_str())
             .map(secall_core::ingest::codex::fallback_session_id)
             .unwrap_or_default()
@@ -1546,6 +1546,10 @@ mod tests {
             fast_dedup_key(p).as_str(),
             "12345678-1234-1234-1234-123456789abc"
         );
+        let compressed = Path::new(
+            "/home/u/.codex/sessions/rollout-2026-02-15T09-20-58-12345678-1234-1234-1234-123456789abc.jsonl.zst",
+        );
+        assert_eq!(fast_dedup_key(compressed), fast_dedup_key(p));
     }
 
     #[test]
