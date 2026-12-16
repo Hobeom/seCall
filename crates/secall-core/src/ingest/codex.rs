@@ -128,20 +128,14 @@ fn parse_codex_jsonl_with_fork(path: &Path) -> Result<(Session, Option<CodexFork
         .map(fallback_session_id)
         .ok_or_else(|| anyhow!("invalid codex session filename: {}", path.display()))?;
 
-    let file = std::fs::File::open(path)?;
-    let file_mtime = file
-        .metadata()
+    let reader = open_rollout(path)?;
+    let file_mtime = std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|st| {
             let duration = st.duration_since(std::time::UNIX_EPOCH).ok()?;
             DateTime::from_timestamp(duration.as_secs() as i64, duration.subsec_nanos())
         });
-    let reader: Box<dyn BufRead> = if is_compressed_rollout(path) {
-        Box::new(BufReader::new(zstd::stream::read::Decoder::new(file)?))
-    } else {
-        Box::new(BufReader::new(file))
-    };
 
     let mut turns: Vec<Turn> = Vec::new();
     let mut pending_calls: HashMap<String, (usize, usize)> = HashMap::new();
@@ -401,6 +395,16 @@ pub fn is_compressed_rollout(path: &Path) -> bool {
 /// A rollout in either form: `<name>.jsonl` or `<name>.jsonl.zst`.
 pub fn is_rollout_file(path: &Path) -> bool {
     path.extension() == Some(OsStr::new("jsonl")) || is_compressed_rollout(path)
+}
+
+/// The rollout's lines, decompressed if Codex compressed it.
+pub fn open_rollout(path: &Path) -> std::io::Result<Box<dyn BufRead>> {
+    let file = std::fs::File::open(path)?;
+    Ok(if is_compressed_rollout(path) {
+        Box::new(BufReader::new(zstd::stream::read::Decoder::new(file)?))
+    } else {
+        Box::new(BufReader::new(file))
+    })
 }
 
 /// `Path::file_stem` of the uncompressed name, so `<name>.jsonl` and

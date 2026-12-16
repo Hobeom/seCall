@@ -1,10 +1,13 @@
 //! A moved project leaves the old transcript behind, and the session goes on
 //! in a new file with the same name. Ingest only the longest copy, so the
 //! result does not depend on which one the directory walk returns first.
+//! Copies are compared by what they hold: a Codex rollout compressed to
+//! `.jsonl.zst` counts as the bytes it decompresses to.
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use super::codex::{is_compressed_rollout, open_rollout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Duplicate {
@@ -39,7 +42,7 @@ pub fn resolve_duplicates(
         let mut copies: Vec<(u64, usize)> = members
             .into_iter()
             .filter(|&i| eligible(&paths[i]))
-            .filter_map(|i| Some((std::fs::metadata(&paths[i]).ok()?.len(), i)))
+            .filter_map(|i| Some((content_len(&paths[i]).ok()?, i)))
             .collect();
         copies.sort_by(|(a_len, a), (b_len, b)| {
             b_len.cmp(a_len).then_with(|| paths[*a].cmp(&paths[*b]))
@@ -87,10 +90,18 @@ pub fn resolve_duplicates(
     (kept, duplicates)
 }
 
+fn content_len(path: &Path) -> std::io::Result<u64> {
+    if is_compressed_rollout(path) {
+        std::io::copy(&mut open_rollout(path)?, &mut std::io::sink())
+    } else {
+        Ok(std::fs::metadata(path)?.len())
+    }
+}
+
 /// Offset of the first byte where `shorter` differs from the start of `longer`.
 fn first_difference(longer: &Path, shorter: &Path, len: u64) -> std::io::Result<Option<u64>> {
-    let mut long = File::open(longer)?;
-    let mut short = File::open(shorter)?.take(len);
+    let mut long = open_rollout(longer)?;
+    let mut short = open_rollout(shorter)?.take(len);
     let mut a = vec![0u8; 64 * 1024];
     let mut b = vec![0u8; 64 * 1024];
     let mut offset = 0u64;
@@ -171,5 +182,73 @@ mod tests {
             .iter()
             .filter(|d| matches!(d, Duplicate::Diverged { .. }));
         assert_eq!(reported.count(), 1);
+    }
+
+    #[test]
+    fn compressed_copies_are_compared_by_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |day: &str, name: &str, body: &str| {
+            let path = dir.path().join(day).join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if name.ends_with(".zst") {
+                std::fs::write(&path, zstd::encode_all(body.as_bytes(), 3).unwrap()).unwrap();
+            } else {
+                std::fs::write(&path, body).unwrap();
+            }
+            path
+        };
+        let key = |path: &Path| {
+            crate::ingest::codex::rollout_stem(path)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let lines = |n: usize| "the same line\n".repeat(n);
+        let short = write("01", "r.jsonl", &lines(100));
+        let long = write("02", "r.jsonl.zst", &lines(200));
+        let equal = write("03", "r.jsonl.zst", &lines(100));
+        let diverged = write("04", "r.jsonl.zst", &lines(50).replace("same", "other"));
+        assert!(std::fs::metadata(&long).unwrap().len() < std::fs::metadata(&short).unwrap().len());
+
+        for paths in [
+            vec![short.clone(), long.clone(), equal.clone(), diverged.clone()],
+            vec![diverged.clone(), equal.clone(), long.clone(), short.clone()],
+        ] {
+            let (kept, mut dropped) = resolve_duplicates(paths, key, |_| true);
+            assert_eq!(kept, std::slice::from_ref(&long));
+            dropped.sort_by_key(|d| match d {
+                Duplicate::Superseded { path, .. } | Duplicate::Diverged { path, .. } => {
+                    path.clone()
+                }
+            });
+            assert_eq!(
+                dropped,
+                [
+                    Duplicate::Superseded {
+                        path: short.clone(),
+                        by: long.clone()
+                    },
+                    Duplicate::Superseded {
+                        path: equal.clone(),
+                        by: long.clone()
+                    },
+                    Duplicate::Diverged {
+                        path: diverged.clone(),
+                        longest: long.clone(),
+                        offset: 4
+                    },
+                ]
+            );
+        }
+
+        // Equal content: the path decides, as for two plain copies.
+        for paths in [
+            [equal.clone(), short.clone()],
+            [short.clone(), equal.clone()],
+        ] {
+            let (kept, dropped) = resolve_duplicates(paths.to_vec(), key, |_| true);
+            assert_eq!(kept, std::slice::from_ref(&short));
+            assert!(matches!(dropped[..], [Duplicate::Superseded { .. }]));
+        }
     }
 }

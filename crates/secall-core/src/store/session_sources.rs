@@ -50,6 +50,7 @@ fn stored_source(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSource> {
         path: r.get(1)?,
         size: r.get(2)?,
         mtime_ns: r.get(3)?,
+        turn_count: r.get(4)?,
     })
 }
 
@@ -60,7 +61,7 @@ impl Database {
         Ok(self
             .conn()
             .query_row(
-                "SELECT session_id, source_path, size, mtime_ns FROM session_sources
+                "SELECT session_id, source_path, size, mtime_ns, turn_count FROM session_sources
                  WHERE source_path = ?1 OR session_id = ?2
                  ORDER BY source_path = ?1 DESC LIMIT 1",
                 params![path, id_hint],
@@ -172,7 +173,7 @@ impl Database {
         let source = self
             .conn()
             .query_row(
-                "SELECT session_id, source_path, size, mtime_ns FROM session_sources
+                "SELECT session_id, source_path, size, mtime_ns, turn_count FROM session_sources
                  WHERE session_id = ?1",
                 [session_id],
                 stored_source,

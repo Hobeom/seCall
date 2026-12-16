@@ -64,6 +64,7 @@ pub struct StoredSource {
     pub path: String,
     pub size: u64,
     pub mtime_ns: Option<i64>,
+    pub turn_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +78,19 @@ pub enum SourceCheck {
 }
 
 impl StoredSource {
+    /// Codex compresses a rollout once it stops writing to it, so the size
+    /// of a `.jsonl.zst` says nothing about how much of the session it
+    /// holds. With one on either side, the parse decides.
+    fn sizes_compare(&self, stat: &SourceStat) -> bool {
+        let plain = |path: &str| !super::codex::is_compressed_rollout(Path::new(path));
+        plain(&self.path) && plain(&stat.path)
+    }
+
     /// `id_hint` is the session the file name stands for. A file named for
     /// something else can be replaced by another session, so its size alone
     /// does not show that history was lost.
     pub fn check(&self, stat: &SourceStat, id_hint: &str) -> SourceCheck {
-        if stat.size < self.size {
+        if stat.size < self.size && self.sizes_compare(stat) {
             if stat.path != self.path {
                 SourceCheck::OlderCopy
             } else if id_hint == self.session_id {
@@ -115,6 +124,13 @@ pub enum SourceRejection {
         indexed_size: u64,
         size: u64,
     },
+    /// A copy with fewer turns than the file the session was indexed from,
+    /// when one of the two is compressed and their sizes do not compare.
+    FewerTurns {
+        indexed_from: String,
+        indexed_turns: usize,
+        turns: usize,
+    },
 }
 
 impl fmt::Display for SourceRejection {
@@ -143,6 +159,15 @@ impl fmt::Display for SourceRejection {
                 "file has {size} bytes but the session is indexed from {indexed_from}, \
                  which had {indexed_size}"
             )?,
+            Self::FewerTurns {
+                indexed_from,
+                indexed_turns,
+                turns,
+            } => write!(
+                f,
+                "file has {turns} turns but the session is indexed from {indexed_from}, \
+                 which had {indexed_turns}"
+            )?,
         }
         write!(f, "; kept the indexed session")
     }
@@ -150,12 +175,14 @@ impl fmt::Display for SourceRejection {
 
 impl std::error::Error for SourceRejection {}
 
-/// Decide whether the file at `stat` is a source of the indexed session
-/// `session_id`. `stored` is the file that session was last indexed from.
-/// `--force` does not override a rejection: it would replace the session
-/// with the content of another one, or with less of its own.
+/// Decide whether the file at `stat`, which parsed as `turns` turns, is a
+/// source of the indexed session `session_id`. `stored` is the file that
+/// session was last indexed from. `--force` does not override a rejection:
+/// it would replace the session with the content of another one, or with
+/// less of its own.
 pub fn claim(
     stat: &SourceStat,
+    turns: usize,
     id_hint: &str,
     session_id: &str,
     stored: Option<&StoredSource>,
@@ -171,11 +198,20 @@ pub fn claim(
         });
     }
     match stored {
-        Some(s) if stat.size < s.size => Err(SourceRejection::ShorterCopy {
-            indexed_from: s.path.clone(),
-            indexed_size: s.size,
-            size: stat.size,
-        }),
+        Some(s) if s.sizes_compare(stat) && stat.size < s.size => {
+            Err(SourceRejection::ShorterCopy {
+                indexed_from: s.path.clone(),
+                indexed_size: s.size,
+                size: stat.size,
+            })
+        }
+        Some(s) if !s.sizes_compare(stat) && turns < s.turn_count => {
+            Err(SourceRejection::FewerTurns {
+                indexed_from: s.path.clone(),
+                indexed_turns: s.turn_count,
+                turns,
+            })
+        }
         _ => Ok(()),
     }
 }
@@ -526,6 +562,7 @@ mod tests {
             path: "/new/s.jsonl".into(),
             size: 100,
             mtime_ns: Some(5),
+            turn_count: 4,
         };
         let stat = |path: &str, size, mtime_ns| SourceStat {
             path: path.into(),
@@ -590,6 +627,7 @@ mod tests {
             path: "/sessions/parent.jsonl".into(),
             size: 100,
             mtime_ns: Some(5),
+            turn_count: 4,
         };
         let stat = |path: &str, size| SourceStat {
             path: path.into(),
@@ -599,6 +637,7 @@ mod tests {
         assert_eq!(
             claim(
                 &stat("/sessions/parent.jsonl", 60),
+                2,
                 "parent",
                 PARENT,
                 Some(&stored)
@@ -606,27 +645,100 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            claim(&stat("/moved/s.jsonl", 140), PARENT, PARENT, Some(&stored)),
+            claim(
+                &stat("/moved/s.jsonl", 140),
+                4,
+                PARENT,
+                PARENT,
+                Some(&stored)
+            ),
             Ok(())
         );
         assert!(matches!(
-            claim(&stat("/moved/s.jsonl", 60), PARENT, PARENT, Some(&stored)),
+            claim(
+                &stat("/moved/s.jsonl", 60),
+                4,
+                PARENT,
+                PARENT,
+                Some(&stored)
+            ),
             Err(SourceRejection::ShorterCopy { .. })
         ));
         for known in [Some(&stored), None] {
             assert!(matches!(
-                claim(&stat("/sessions/child.jsonl", 140), CHILD, PARENT, known),
+                claim(&stat("/sessions/child.jsonl", 140), 4, CHILD, PARENT, known),
                 Err(SourceRejection::OtherSession { .. })
             ));
         }
         assert_eq!(
             claim(
                 &stat("/tmp/transcript.jsonl", 140),
+                4,
                 "transcript",
                 PARENT,
                 None
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn compressed_copies_are_compared_by_their_turns() {
+        const ID: &str = "01a25835-e3ad-7000-8000-000000000001";
+        let source = |path: &str, size| StoredSource {
+            session_id: ID.into(),
+            path: path.into(),
+            size,
+            mtime_ns: Some(5),
+            turn_count: 4,
+        };
+        let stat = |path: &str, size, mtime_ns| SourceStat {
+            path: path.into(),
+            size,
+            mtime_ns: Some(mtime_ns),
+        };
+        let plain = source("/day/r.jsonl", 900);
+        let compressed = source("/day/r.jsonl.zst", 90);
+
+        // Codex replaced the rollout with its smaller compressed copy.
+        assert_eq!(
+            plain.check(&stat("/day/r.jsonl.zst", 90, 5), ID),
+            SourceCheck::Changed
+        );
+        assert_eq!(
+            compressed.check(&stat("/day/r.jsonl", 900, 5), ID),
+            SourceCheck::Changed
+        );
+        assert_eq!(
+            compressed.check(&stat("/day/r.jsonl.zst", 90, 5), ID),
+            SourceCheck::Unchanged
+        );
+        assert_eq!(
+            compressed.check(&stat("/day/r.jsonl.zst", 80, 6), ID),
+            SourceCheck::Changed
+        );
+        assert_eq!(
+            compressed.check(&stat("/old/r.jsonl", 60, 6), ID),
+            SourceCheck::Changed
+        );
+
+        for (stored, path, size) in [
+            (&plain, "/day/r.jsonl.zst", 90),
+            (&compressed, "/old/r.jsonl", 60),
+            (&compressed, "/old/r.jsonl.zst", 30),
+        ] {
+            let copy = stat(path, size, 6);
+            for turns in [4, 8] {
+                assert_eq!(claim(&copy, turns, ID, ID, Some(stored)), Ok(()));
+            }
+            assert!(matches!(
+                claim(&copy, 3, ID, ID, Some(stored)),
+                Err(SourceRejection::FewerTurns {
+                    indexed_turns: 4,
+                    turns: 3,
+                    ..
+                })
+            ));
+        }
     }
 }

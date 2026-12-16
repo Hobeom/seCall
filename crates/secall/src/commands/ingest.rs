@@ -1220,7 +1220,14 @@ fn ingest_single_session(
         };
         let rejection = source.and_then(|stat| {
             let id_hint = fast_dedup_key(Path::new(&stat.path));
-            claim(stat, &id_hint, &session.id, stored.source.as_ref()).err()
+            claim(
+                stat,
+                session.turns.len(),
+                &id_hint,
+                &session.id,
+                stored.source.as_ref(),
+            )
+            .err()
         });
         // A session indexed before sources were recorded may have come from
         // this very file, so let the turns decide unless `--force` skips them.
