@@ -36,3 +36,4 @@ openvino = ["secall-core/openvino"]
 tempfile = "3.27.0"
 mockito = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+zstd.workspace = true

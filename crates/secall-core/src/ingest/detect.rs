@@ -1,12 +1,18 @@
+use std::collections::HashSet;
 use std::io::BufRead;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 
 use super::{
-    chatgpt::ChatGptParser, claude::ClaudeCodeParser, claude_ai::ClaudeAiParser,
-    codex::CodexParser, gemini::GeminiParser, gemini_web::GeminiWebParser,
-    opencode::OpenCodeParser, SessionParser,
+    chatgpt::ChatGptParser,
+    claude::ClaudeCodeParser,
+    claude_ai::ClaudeAiParser,
+    codex::{is_compressed_rollout, is_rollout_file, CodexParser},
+    gemini::GeminiParser,
+    gemini_web::GeminiWebParser,
+    opencode::OpenCodeParser,
+    SessionParser,
 };
 
 pub fn detect_parser(path: &Path) -> Result<Box<dyn SessionParser>> {
@@ -183,7 +189,8 @@ pub fn find_claude_sessions(base: Option<&Path>) -> Result<Vec<std::path::PathBu
     Ok(paths)
 }
 
-/// Find all Codex session files under the given base directory
+/// Find all Codex session files (`.jsonl` and `.jsonl.zst`) under the given
+/// base directory
 pub fn find_codex_sessions(base: Option<&Path>) -> Result<Vec<std::path::PathBuf>> {
     let default_base;
     let base = match base {
@@ -208,10 +215,19 @@ pub fn find_codex_sessions(base: Option<&Path>) -> Result<Vec<std::path::PathBuf
         .filter_map(|e| e.ok())
     {
         let p = entry.path();
-        if p.extension().map(|e| e == "jsonl").unwrap_or(false) {
+        if is_rollout_file(p) {
             paths.push(p.to_path_buf());
         }
     }
+
+    // Both forms exist while Codex compresses a rollout. The plain file is the
+    // original and complete; the compressed copy may still be being written.
+    let plain: HashSet<PathBuf> = paths
+        .iter()
+        .filter(|p| !is_compressed_rollout(p))
+        .cloned()
+        .collect();
+    paths.retain(|p| !is_compressed_rollout(p) || !plain.contains(&p.with_extension("")));
     Ok(paths)
 }
 
@@ -320,6 +336,48 @@ mod tests {
         let base = tmp.path().join("nonexistent");
         let result = find_codex_sessions(Some(&base)).unwrap();
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_find_codex_sessions_includes_compressed_and_prefers_plain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join(".codex").join("sessions");
+        let day1 = sessions.join("2026").join("12").join("01");
+        let day2 = sessions.join("2026").join("12").join("02");
+        std::fs::create_dir_all(&day1).unwrap();
+        std::fs::create_dir_all(&day2).unwrap();
+        for p in [
+            day1.join("rollout-a.jsonl"),
+            day1.join("rollout-b.jsonl.zst"),
+            day2.join("rollout-c.jsonl"),
+            day2.join("rollout-c.jsonl.zst"),
+            day2.join("rollout-d.zst"),
+            day2.join("rollout-e.json"),
+        ] {
+            std::fs::write(p, "").unwrap();
+        }
+
+        let mut found = find_codex_sessions(Some(&sessions)).unwrap();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                day1.join("rollout-a.jsonl"),
+                day1.join("rollout-b.jsonl.zst"),
+                day2.join("rollout-c.jsonl"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_detect_compressed_codex_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join(".codex").join("sessions").join("2026");
+        std::fs::create_dir_all(&sub).unwrap();
+        let p = sub.join("rollout-abc.jsonl.zst");
+        std::fs::write(&p, zstd::encode_all(&b"{}\n"[..], 0).unwrap()).unwrap();
+        let parser = detect_parser(&p).unwrap();
+        assert_eq!(parser.agent_kind(), super::super::types::AgentKind::Codex);
     }
 
     #[test]
