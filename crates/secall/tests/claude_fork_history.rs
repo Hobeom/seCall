@@ -521,6 +521,26 @@ fn fork_lineage_indexed_in_shared_mode_is_left_alone() {
 }
 
 #[test]
+fn a_config_that_does_not_parse_stops_ingest_before_any_write() {
+    let env = Env::new(false);
+    let config = env.root().join("config.toml");
+    fs::write(&config, "[ingest]\nclaude_fork_history = \"Full\"\n").unwrap();
+    env.write(ROOT, &root(2));
+    let output = env
+        .secall()
+        .arg("ingest")
+        .arg(env.projects())
+        .args(["--no-semantic", "--no-embed", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&config.display().to_string()), "{output:?}");
+    assert!(!env.root().join("index.sqlite").exists());
+    assert!(!env.root().join("vault").exists());
+}
+
+#[test]
 fn config_set_accepts_only_shared_or_full() {
     let env = Env::new(false);
     let config = env.root().join("config.toml");

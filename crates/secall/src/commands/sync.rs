@@ -79,7 +79,7 @@ pub async fn run_with_progress(args: SyncArgs, sink: &dyn ProgressSink) -> Resul
         no_embed,
     } = args;
 
-    let config = Config::load_or_default();
+    let config = Config::try_load_or_default()?;
     let vault_git = VaultGit::new(&config.vault.path, &config.vault.branch);
 
     let mut outcome = SyncOutcome::default();

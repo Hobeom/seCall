@@ -176,7 +176,7 @@ pub async fn run(
     auto_graph: bool,
     format: &OutputFormat,
 ) -> Result<()> {
-    let config = Config::load_or_default();
+    let config = Config::try_load_or_default()?;
     let db_path = get_default_db_path();
     let db = Database::open(&db_path)?;
     let vault = Vault::new(config.vault.path.clone());
@@ -322,7 +322,7 @@ pub async fn run_with_progress(args: IngestArgs, sink: &dyn ProgressSink) -> Res
         auto_graph,
     } = args;
 
-    let config = Config::load_or_default();
+    let config = Config::try_load_or_default()?;
     let db_path = get_default_db_path();
     let db = Database::open(&db_path)?;
     let vault = Vault::new(config.vault.path.clone());

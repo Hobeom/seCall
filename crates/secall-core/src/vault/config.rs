@@ -502,10 +502,26 @@ impl Config {
     /// Unlike `load`, a bad `ingest.host` does not discard the whole file;
     /// the ingest path rejects it through `IngestConfig::validate`.
     pub fn load_or_default() -> Self {
-        let loaded: Option<Config> = std::fs::read_to_string(Self::config_path())
-            .ok()
-            .and_then(|content| toml::from_str(&content).ok());
-        loaded.unwrap_or_default().apply_env_overrides()
+        Self::try_load_or_default().unwrap_or_else(|_| Self::default().apply_env_overrides())
+    }
+
+    /// The defaults only when there is no config file. Commands that write
+    /// sessions use this: with a file that does not parse they would otherwise
+    /// index under the default vault, host and Claude fork mode.
+    pub fn try_load_or_default() -> Result<Self> {
+        use anyhow::Context as _;
+
+        let path = Self::config_path();
+        let config = match std::fs::read_to_string(&path) {
+            Ok(content) => toml::from_str(&content)
+                .with_context(|| format!("cannot use config file {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("cannot read config file {}", path.display()))
+            }
+        };
+        Ok(config.apply_env_overrides())
     }
 
     fn apply_env_overrides(mut self) -> Self {
@@ -1161,14 +1177,24 @@ mod claude_fork_history_tests {
     }
 
     #[test]
-    fn load_rejects_an_unknown_mode() {
+    fn an_unknown_mode_is_an_error_not_the_defaults() {
         let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "[ingest]\nclaude_fork_history = \"own\"\n").unwrap();
         std::env::set_var("SECALL_CONFIG_PATH", &path);
         let loaded = Config::load();
+        let strict = Config::try_load_or_default();
+        std::env::set_var("SECALL_CONFIG_PATH", dir.path().join("missing.toml"));
+        let missing = Config::try_load_or_default();
         std::env::remove_var("SECALL_CONFIG_PATH");
         assert!(loaded.is_err());
+        let err = format!("{:#}", strict.unwrap_err());
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("claude_fork_history"), "{err}");
+        assert_eq!(
+            missing.unwrap().ingest.claude_fork_history,
+            ClaudeForkHistory::Shared
+        );
     }
 }
